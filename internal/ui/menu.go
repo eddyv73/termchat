@@ -1,0 +1,193 @@
+package ui
+
+import (
+	"strings"
+
+	tea "charm.land/bubbletea/v2"
+
+	"termchat/internal/proto"
+)
+
+type menuItem struct {
+	label  string
+	danger bool
+	act    func(m *Model) tea.Cmd
+}
+
+// menu is a context menu anchored at a screen position.
+type menu struct {
+	x, y        int
+	title       string
+	items       []menuItem
+	sel         int
+	regionStart int // index of the first region belonging to the menu
+}
+
+func (m *Model) openMenu(x, y int, title string, items []menuItem) {
+	if len(items) == 0 {
+		return
+	}
+	m.menu = &menu{x: x, y: y, title: title, items: items}
+}
+
+func (m *Model) runMenuItem(i int) tea.Cmd {
+	mn := m.menu
+	m.menu = nil
+	if mn == nil || i < 0 || i >= len(mn.items) || mn.items[i].act == nil {
+		return nil
+	}
+	return mn.items[i].act(m)
+}
+
+func (m *Model) menuKey(msg tea.KeyPressMsg) tea.Cmd {
+	mn := m.menu
+	switch msg.String() {
+	case "esc", "ctrl+x", "left":
+		m.menu = nil
+	case "up", "k", "shift+tab":
+		mn.sel = (mn.sel + len(mn.items) - 1) % len(mn.items)
+	case "down", "j", "tab":
+		mn.sel = (mn.sel + 1) % len(mn.items)
+	case "home":
+		mn.sel = 0
+	case "end":
+		mn.sel = len(mn.items) - 1
+	case "enter", "space", " ":
+		return m.runMenuItem(mn.sel)
+	case "ctrl+c":
+		m.quit = true
+	}
+	return nil
+}
+
+// renderMenu draws the menu over lines, moved as needed to stay inside the
+// window, and records its regions.
+func (m *Model) renderMenu(lines []string) {
+	mn := m.menu
+	iw := width(mn.title) + 2
+	for _, it := range mn.items {
+		iw = max(iw, width(it.label)+2)
+	}
+	iw = min(iw, m.w-2)
+	bw, bh := iw+2, len(mn.items)+2
+	x := max(min(mn.x, m.w-bw), 0)
+	y := max(min(mn.y, m.h-bh), 0)
+
+	title := ""
+	if mn.title != "" {
+		title = " " + trunc(mn.title, iw-2) + " "
+	}
+	box := make([]string, 0, bh)
+	box = append(box, stPanelDim.Render("╭"+title+strings.Repeat("─", iw-width(title))+"╮"))
+	mn.regionStart = len(m.regions)
+	m.add(region{x: 0, y: 0, w: m.w, h: m.h, kind: rgBackdrop, id: 2})
+	m.add(region{x: x, y: y, w: bw, h: bh, kind: rgMenu})
+	for i, it := range mn.items {
+		st := stPanel
+		switch {
+		case i == mn.sel:
+			st = stPanelHi
+		case it.danger:
+			st = stPanel.Foreground(cRed)
+		}
+		box = append(box, stPanelDim.Render("│")+st.Render(fit(" "+trunc(it.label, iw-2), iw))+stPanelDim.Render("│"))
+		m.add(region{x: x + 1, y: y + 1 + i, w: iw, h: 1, kind: rgMenuItem, idx: i})
+	}
+	box = append(box, stPanelDim.Render("╰"+strings.Repeat("─", iw)+"╯"))
+	overlay(lines, box, x, y)
+}
+
+// ---- The menus ----
+
+func (m *Model) openAppMenu(x, y int) {
+	var items []menuItem
+	if m.me.Admin {
+		items = append(items, menuItem{label: "Crear invitación", act: (*Model).makeInvite})
+	}
+	items = append(items,
+		menuItem{label: "Atajos de teclado", act: func(m *Model) tea.Cmd { m.dialog = helpDialog(); return nil }},
+		menuItem{label: "Cerrar sesión", act: func(m *Model) tea.Cmd { return m.toLogin("") }},
+		menuItem{label: "Salir de termchat", act: func(m *Model) tea.Cmd { m.quit = true; return nil }},
+	)
+	m.openMenu(x, y, clean(m.me.Name, false), items)
+}
+
+func (m *Model) canDelete(msg proto.Message) bool {
+	return msg.From == m.me.ID || m.me.Admin
+}
+
+func (m *Model) openMessageMenu(c *conv, i, x, y int) {
+	msg := c.msgs[i]
+	var items []menuItem
+	if msg.File != nil {
+		if isImageName(msg.File.Name) {
+			items = append(items, menuItem{label: "Ver imagen", act: func(m *Model) tea.Cmd { return m.viewImage(msg) }})
+		}
+		items = append(items,
+			menuItem{label: "Descargar", act: func(m *Model) tea.Cmd { return m.download(msg) }},
+			menuItem{label: "Copiar nombre", act: func(m *Model) tea.Cmd { return m.copyText(msg.File.Name) }},
+		)
+	} else {
+		items = append(items, menuItem{label: "Copiar texto", act: func(m *Model) tea.Cmd { return m.copyText(msg.Text) }})
+	}
+	if msg.From != m.me.ID {
+		if _, ok := m.users[msg.From]; ok {
+			items = append(items, menuItem{label: "Mensaje directo a " + clean(msg.FromName, false),
+				act: func(m *Model) tea.Cmd { m.startDM(msg.From); return nil }})
+		}
+	}
+	if m.canDelete(msg) {
+		items = append(items, menuItem{label: "Borrar", danger: true, act: func(m *Model) tea.Cmd {
+			m.confirmDelete(msg)
+			return nil
+		}})
+	}
+	m.openMenu(x, y, "", items)
+}
+
+func (m *Model) openConvMenu(id int64, x, y int) {
+	c := m.convs[id]
+	if c == nil {
+		return
+	}
+	var items []menuItem
+	if id != m.current {
+		items = append(items, menuItem{label: "Abrir", act: func(m *Model) tea.Cmd { return m.openConv(id) }})
+	}
+	items = append(items,
+		menuItem{label: "Marcar como leída", act: func(m *Model) tea.Cmd { m.markConvRead(id); return nil }},
+		menuItem{label: "Ver miembros", act: func(m *Model) tea.Cmd { return m.showMembers(id) }},
+	)
+	switch {
+	case c.Kind == proto.KindGroup:
+		items = append(items, menuItem{label: "Invitar a alguien…", act: func(m *Model) tea.Cmd {
+			m.dialog = inviteUserDialog(m, id, nil)
+			return nil
+		}})
+	case c.Kind == proto.KindDM:
+		peer := c.Peer
+		items = append(items, menuItem{label: "Invitar a grupo…", act: func(m *Model) tea.Cmd {
+			m.dialog = pickGroupDialog(m, peer)
+			return nil
+		}})
+	}
+	if c.Kind == proto.KindGroup || (c.Kind == proto.KindChannel && c.Name != proto.GeneralChannel) {
+		items = append(items, menuItem{label: "Salir", danger: true, act: func(m *Model) tea.Cmd {
+			m.confirmLeave(id)
+			return nil
+		}})
+	}
+	m.openMenu(x, y, m.convLabel(c), items)
+}
+
+// openUserMenu is the menu for a person (members panel).
+func (m *Model) openUserMenu(id int64, x, y int) {
+	u, ok := m.users[id]
+	if !ok || id == m.me.ID {
+		return
+	}
+	m.openMenu(x, y, clean(u.Name, false), []menuItem{
+		{label: "Mensaje directo", act: func(m *Model) tea.Cmd { m.startDM(id); return nil }},
+		{label: "Invitar a grupo…", act: func(m *Model) tea.Cmd { m.dialog = pickGroupDialog(m, id); return nil }},
+	})
+}

@@ -1,0 +1,13 @@
+services:
+  termchat:
+    build: .
+    ports:
+      - "8443:8443"
+    volumes:
+      # Base de datos, archivos, certificado y llave maestra. Respáldalo:
+      # sin master.key los mensajes guardados no se pueden leer.
+      - termchat-data:/data
+    restart: unless-stopped
+
+volumes:
+  termchat-data:

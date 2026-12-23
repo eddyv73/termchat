@@ -1,0 +1,533 @@
+package ui
+
+import (
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+
+	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
+
+	"termchat/internal/proto"
+)
+
+// geom is where each part of the main screen goes for the current size.
+type geom struct {
+	ok                 bool // the window is large enough to draw anything
+	showSide, showMain bool
+	sideW              int
+	mainX, mainW       int
+	bodyY, bodyH       int // rows between the top bar and the help line
+	msgY, msgH         int
+}
+
+const (
+	minW      = 20
+	minH      = 8
+	sideMinW  = 60 // below this width the sidebar and the chat take turns
+	btnFiles  = "[archivos]"
+	btnAttach = "[adjuntar]"
+	btnNew    = "[+ nuevo]"
+	btnSide   = "[≡]"
+)
+
+func (m *Model) geom() geom {
+	g := geom{}
+	if m.w < minW || m.h < minH {
+		return g
+	}
+	g.ok = true
+	g.bodyY, g.bodyH = 1, m.h-2
+	switch {
+	case m.w >= sideMinW:
+		g.showSide, g.showMain = true, true
+		g.sideW = min(max(m.w/3+2, 24), 32)
+		g.mainX = g.sideW + 1
+		g.mainW = m.w - g.mainX
+	case m.focus == focusSidebar:
+		g.showSide = true
+		g.sideW = m.w
+	default:
+		g.showMain = true
+		g.mainW = m.w
+	}
+	g.msgY, g.msgH = g.bodyY+2, g.bodyH-5
+	return g
+}
+
+// View implements tea.Model.
+func (m *Model) View() tea.View {
+	v := tea.NewView(strings.Join(m.render(), "\n"))
+	v.AltScreen = true
+	// Clicks, wheel and drags always; plain pointer movement only while a
+	// menu or dialog is open (hover highlight), to avoid a redraw per cell
+	// the pointer crosses the rest of the time.
+	v.MouseMode = tea.MouseModeCellMotion
+	if m.menu != nil || m.dialog != nil {
+		v.MouseMode = tea.MouseModeAllMotion
+	}
+	v.WindowTitle = "termchat"
+	return v
+}
+
+// render draws the whole screen as m.h lines and records the clickable
+// regions of everything it draws.
+func (m *Model) render() []string {
+	m.regions = m.regions[:0]
+	m.stale = false
+	if m.w <= 0 || m.h <= 0 {
+		return nil
+	}
+	lines := make([]string, m.h)
+	switch {
+	case m.w < minW || m.h < minH:
+		lines[0] = stDim.Render(trunc("ventana muy pequeña", m.w))
+	case m.screen == screenLogin:
+		m.renderLogin(lines)
+	default:
+		m.renderMain(lines)
+	}
+	if m.w >= minW && m.h >= minH {
+		if m.dialog != nil {
+			m.renderDialog(lines)
+		}
+		if m.menu != nil {
+			m.renderMenu(lines)
+		}
+	}
+	for i, l := range lines {
+		if width(l) > m.w {
+			lines[i] = ansi.Truncate(l, m.w, "") + "\x1b[0m"
+		}
+	}
+	return lines
+}
+
+func (m *Model) renderMain(lines []string) {
+	g := m.geom()
+	lines[0] = m.topBar()
+	lines[m.h-1] = stDim.Render(trunc(" "+m.helpText(), m.w))
+
+	var side, main []string
+	if g.showSide {
+		side = m.renderSidebar(g)
+	}
+	if g.showMain {
+		main = m.renderPane(g)
+	}
+	sep := stDim.Render("│")
+	for i := 0; i < g.bodyH; i++ {
+		switch {
+		case g.showSide && g.showMain:
+			lines[g.bodyY+i] = side[i] + sep + main[i]
+		case g.showSide:
+			lines[g.bodyY+i] = side[i]
+		default:
+			lines[g.bodyY+i] = main[i]
+		}
+	}
+}
+
+func (m *Model) topBar() string {
+	name := clean(m.me.Name, false)
+	if name == "" {
+		name = "…"
+	}
+	if m.me.Admin {
+		name += " (admin)"
+	}
+	app := " termchat "
+	user := trunc(name, max(m.w-width(app)-8, 4)) + " ▾"
+	left := stBarBold.Render(app) + stBarDim.Render("· ") + stBar.Render(user)
+	m.add(region{x: width(app) + 2, y: 0, w: width(user), h: 1, kind: rgTopUser})
+
+	var dot, text string
+	switch m.conn {
+	case connOnline:
+		dot, text = stBar.Foreground(cGreen).Render("●"), "en línea"
+		if m.backend != nil {
+			text += " · " + m.backend.Server()
+		}
+	case connConnecting:
+		dot, text = stBar.Foreground(cAmber).Render("●"), "conectando…"
+	default:
+		dot, text = stBar.Foreground(cRed).Render("●"), "sin conexión, reintentando…"
+	}
+	room := m.w - width(left) - 3
+	right := dot + stBar.Render(" ")
+	if room >= 6 {
+		right = dot + stBarDim.Render(" "+trunc(text, room)+" ")
+	}
+	gap := m.w - width(left) - width(right)
+	return left + stBar.Render(spaces(gap)) + right
+}
+
+func (m *Model) helpText() string {
+	const sel = "shift/option+arrastrar: seleccionar texto"
+	switch {
+	case m.menu != nil:
+		return "↑↓ elegir · enter aceptar · esc cerrar"
+	case m.dialog != nil:
+		return "tab cambiar · ↑↓ mover · enter aceptar · esc cerrar"
+	}
+	common := "ctrl+x menú · ctrl+n nuevo · f1 ayuda · ctrl+o adjuntar · ctrl+g miembros · ctrl+c salir · " + sel
+	switch m.focus {
+	case focusSidebar:
+		return "↑↓ chat · enter abrir · m menú · tab panel · " + common
+	case focusMessages:
+		return "↑↓ mensaje · enter menú/ver/descargar · c copiar · tab panel · " + common
+	}
+	return "enter enviar · tab panel · " + common
+}
+
+// sideItem is one entry of the chat list: a one-row section header or a
+// two-row chat. start is its first row within the whole list.
+type sideItem struct {
+	header string
+	c      *conv
+	start  int
+	h      int
+}
+
+// sideItems lays the list out: GRUPOS and its chats, then DMS and its
+// chats. An empty section has no header. It also returns the total height.
+func (m *Model) sideItems() ([]sideItem, int) {
+	var items []sideItem
+	row := 0
+	for _, sec := range []struct {
+		title  string
+		groups bool
+	}{{"GRUPOS", true}, {"DMS", false}} {
+		chats := m.section(sec.groups)
+		if len(chats) == 0 {
+			continue
+		}
+		items = append(items, sideItem{header: sec.title, start: row, h: 1})
+		row++
+		for _, c := range chats {
+			items = append(items, sideItem{c: c, start: row, h: 2})
+			row += 2
+		}
+	}
+	return items, row
+}
+
+// sideListH is how many rows the chat list has.
+func sideListH(g geom) int { return max(g.bodyH-2, 1) }
+
+// sideClamp snaps a row offset to the start of an item (so no chat is ever
+// cut in half) and keeps it inside the list.
+func sideClamp(items []sideItem, total, listH, scroll int) int {
+	// The furthest useful offset: the first item start from which the rest fits.
+	maxScroll := 0
+	for _, it := range items {
+		maxScroll = it.start
+		if total-it.start <= listH {
+			break
+		}
+	}
+	scroll = min(max(scroll, 0), maxScroll)
+	snapped := 0
+	for _, it := range items {
+		if it.start <= scroll {
+			snapped = it.start
+		}
+	}
+	return snapped
+}
+
+// scrollSide moves the chat list by n items (headers count as one).
+func (m *Model) scrollSide(n int) {
+	g := m.geom()
+	if !g.ok {
+		return
+	}
+	items, total := m.sideItems()
+	if len(items) == 0 {
+		m.sideScroll = 0
+		return
+	}
+	listH := sideListH(g)
+	m.sideScroll = sideClamp(items, total, listH, m.sideScroll)
+	at := 0
+	for i, it := range items {
+		if it.start <= m.sideScroll {
+			at = i
+		}
+	}
+	at = min(max(at+n, 0), len(items)-1)
+	m.sideScroll = sideClamp(items, total, listH, items[at].start)
+}
+
+// renderSidebar draws the chat list: section headers and one two-line row
+// per chat, then a status line and the [+ nuevo] button.
+func (m *Model) renderSidebar(g geom) []string {
+	w := g.sideW
+	out := make([]string, g.bodyH)
+	for i := range out {
+		out[i] = spaces(w)
+	}
+	m.add(region{x: 0, y: g.bodyY, w: w, h: g.bodyH, kind: rgSidebar})
+	items, total := m.sideItems()
+	listH := min(sideListH(g), g.bodyH-2)
+	m.sideScroll = sideClamp(items, total, listH, m.sideScroll)
+	above, below := 0, 0
+	for _, it := range items {
+		y := it.start - m.sideScroll
+		switch {
+		case y < 0:
+			if it.c != nil {
+				above++
+			}
+		case y+it.h > listH:
+			if it.c != nil {
+				below++
+			}
+		case it.c == nil:
+			// Headers are not clickable: no region, clicks reach rgSidebar.
+			out[y] = stSection.Render(fit(" "+it.header, w))
+		default:
+			out[y], out[y+1] = m.chatRow(it.c, w)
+			m.add(region{x: 0, y: g.bodyY + y, w: w, h: 2, kind: rgSideConv, id: it.c.ID})
+		}
+	}
+	// How many chats are hidden above and below, on the line over the button.
+	hint := ""
+	switch {
+	case len(items) == 0 && m.conn == connOnline:
+		hint = "Sin chats todavía"
+	case above > 0 && below > 0:
+		hint = fmt.Sprintf("↑ %d más · ↓ %d más", above, below)
+	case above > 0:
+		hint = fmt.Sprintf("↑ %d más", above)
+	case below > 0:
+		hint = fmt.Sprintf("↓ %d más", below)
+	}
+	out[g.bodyH-2] = stDim.Render(fit(" "+trunc(hint, w-2), w))
+	label := " " + btnNew
+	if m.focus == focusSidebar && m.sideSel == sideNew {
+		out[g.bodyH-1] = stSelect.Render(fit(label, w))
+	} else {
+		out[g.bodyH-1] = stButton.Render(label) + spaces(w-width(label))
+	}
+	m.add(region{x: 0, y: g.bodyY + g.bodyH - 1, w: min(w, width(label)+1), h: 1, kind: rgSideNew})
+	return out
+}
+
+// listStamp is the short time of a chat's last message: the hour today,
+// the date before.
+func (m *Model) listStamp(at int64) string {
+	t := time.UnixMilli(at).In(m.now().Location())
+	y1, m1, d1 := t.Date()
+	y2, m2, d2 := m.now().Date()
+	if y1 == y2 && m1 == m2 && d1 == d2 {
+		return t.Format("15:04")
+	}
+	return t.Format("02/01")
+}
+
+// preview is the one-line summary of a chat's last message.
+func (m *Model) preview(c *conv) string {
+	if names := m.typingNames(c); len(names) > 0 {
+		if isGroup(c) {
+			return names[0] + " está escribiendo…"
+		}
+		return "escribiendo…"
+	}
+	last := c.Last
+	if last == nil {
+		return "Sin mensajes todavía"
+	}
+	text := strings.Join(strings.Fields(clean(last.Text, false)), " ")
+	if last.File != nil {
+		text = fileMark(last.File.Name) + " " + clean(last.File.Name, false)
+	}
+	switch {
+	case last.From == m.me.ID:
+		return "Tú: " + text
+	case isGroup(c):
+		return clean(last.FromName, false) + ": " + text
+	}
+	return text
+}
+
+// chatRow renders the two lines of a chat: mark, name and time; then the
+// preview and the unread badge.
+func (m *Model) chatRow(c *conv, w int) (string, string) {
+	stamp := ""
+	if c.Last != nil {
+		stamp = m.listStamp(c.Last.At)
+	}
+	badge := ""
+	if c.Unread > 99 {
+		badge = "99+"
+	} else if c.Unread > 0 {
+		badge = strconv.Itoa(c.Unread)
+	}
+	// " m name… hh:mm " and "   preview… [n] ".
+	nameW := w - 4
+	if stamp != "" {
+		nameW -= width(stamp) + 1
+	}
+	if nameW < 4 { // too narrow for both: the name wins
+		stamp, nameW = "", w-4
+	}
+	prevW := w - 4
+	if badge != "" {
+		prevW -= width(badge) + 3
+	}
+	mark := m.convMark(c)
+	name := fit(trunc(m.convName(c), nameW), nameW)
+	prev := fit(trunc(m.preview(c), prevW), prevW)
+
+	hi, selected := stCurrent, m.focus == focusSidebar && m.sideSel == c.ID
+	if selected {
+		hi = stSelect
+	}
+	if selected || c.ID == m.current {
+		l1 := " " + mark + " " + name
+		if stamp != "" {
+			l1 += " " + stamp
+		}
+		l2 := "   " + prev
+		if badge != "" {
+			l2 += " (" + badge + ")"
+		}
+		return hi.Render(fit(l1+" ", w)), hi.Bold(false).Render(fit(l2+" ", w))
+	}
+
+	// Groups in the accent tone, marker included; people in the normal
+	// colour with their presence dot.
+	stName := stBold
+	switch {
+	case isGroup(c):
+		mark, stName = stGroup.Render(mark), stGroup
+	case m.users[c.Peer].Online:
+		mark = stOnline.Render(mark)
+	default:
+		mark = stDim.Render(mark)
+	}
+	stStamp := stDim
+	if c.Unread > 0 {
+		stStamp = stOnline
+	}
+	l1 := " " + mark + " " + stName.Render(name)
+	if stamp != "" {
+		l1 += " " + stStamp.Render(stamp)
+	}
+	l2 := "   " + stDim.Render(prev)
+	if badge != "" {
+		l2 += " " + stBadge.Render(" "+badge+" ")
+	}
+	return fit(l1+" ", w), fit(l2+" ", w)
+}
+
+// renderPane draws the conversation: header, messages, typing line, input.
+func (m *Model) renderPane(g geom) []string {
+	w, x := g.mainW, g.mainX
+	out := make([]string, g.bodyH)
+	rule := stDim.Render(strings.Repeat("─", w))
+	c := m.cur()
+
+	// Header.
+	head, btn := "", ""
+	left := 1
+	if !g.showSide {
+		head = " " + stButton.Render(btnSide)
+		m.add(region{x: x, y: g.bodyY, w: width(btnSide) + 2, h: 1, kind: rgSideToggle})
+		left += width(btnSide) + 1
+	}
+	if c != nil {
+		if w >= 34 {
+			btn = btnFiles
+		}
+		titleW := w - left - 1
+		if btn != "" {
+			titleW -= width(btn) + 2
+		}
+		title := m.convName(c)
+		info := " · " + m.convInfo(c)
+		if width(title)+width(info) > titleW {
+			info = ""
+		}
+		title = trunc(title, titleW)
+		head += " " + stBold.Render(title) + stDim.Render(info)
+		m.add(region{x: x + left, y: g.bodyY, w: max(width(title)+width(info), 1), h: 1, kind: rgHeader})
+		if btn != "" {
+			gap := w - width(head) - width(btn) - 1
+			head += spaces(gap) + stButton.Render(btn)
+			m.add(region{x: x + w - width(btn) - 1, y: g.bodyY, w: width(btn), h: 1, kind: rgFilesBtn})
+		}
+	}
+	out[0] = fit(head, w)
+	out[1] = rule
+
+	// Messages.
+	m.add(region{x: x, y: g.msgY, w: w, h: g.msgH, kind: rgMsgArea})
+	body := m.renderMessages(g, c)
+	copy(out[2:], body)
+
+	// Typing / notice line.
+	out[2+g.msgH] = fit(m.statusLine(c, w), w)
+	out[3+g.msgH] = rule
+
+	// Input row.
+	inW := w - 1
+	abtn := ""
+	if w >= 34 {
+		abtn = btnAttach
+		inW -= width(abtn) + 2
+	}
+	m.input.SetWidth(max(inW-width(m.input.Prompt)-1, 1))
+	row := " " + fit(m.input.View(), inW)
+	m.add(region{x: x, y: g.bodyY + g.bodyH - 1, w: inW + 1, h: 1, kind: rgInput})
+	if abtn != "" {
+		row += " " + stButton.Render(abtn) + " "
+		m.add(region{x: x + inW + 2, y: g.bodyY + g.bodyH - 1, w: width(abtn), h: 1, kind: rgAttachBtn})
+	}
+	out[4+g.msgH] = fit(row, w)
+	return out
+}
+
+func (m *Model) convInfo(c *conv) string {
+	if c.Kind == proto.KindDM {
+		if m.users[c.Peer].Online {
+			return "en línea"
+		}
+		return "desconectado"
+	}
+	if c.Members == 1 {
+		return "1 miembro"
+	}
+	return fmt.Sprintf("%d miembros", c.Members)
+}
+
+func (m *Model) statusLine(c *conv, w int) string {
+	if m.notice != "" && m.now().Sub(m.noticeAt) < noticeShown {
+		st := stDim
+		if m.noticeWarn {
+			st = stWarn
+		}
+		return " " + st.Render(trunc(m.notice, w-2))
+	}
+	if m.conn == connOffline && m.connErr != "" {
+		return " " + stWarn.Render(trunc(m.connErr, w-2))
+	}
+	if c == nil {
+		return ""
+	}
+	names := m.typingNames(c)
+	text := ""
+	switch len(names) {
+	case 0:
+		return ""
+	case 1:
+		text = names[0] + " está escribiendo…"
+	case 2:
+		text = names[0] + " y " + names[1] + " están escribiendo…"
+	default:
+		text = "varias personas están escribiendo…"
+	}
+	return " " + stDim.Italic(true).Render(trunc(text, w-2))
+}
