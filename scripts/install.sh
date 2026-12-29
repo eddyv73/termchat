@@ -37,7 +37,7 @@ base="https://github.com/$repo/releases/download/$tag"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
-echo "Descargando termchat $tag para $os/$arch…"
+echo "Descargando termchat $tag para ${os}/${arch}..."
 curl -fsSL -o "$tmp/$file" "$base/$file"
 curl -fsSL -o "$tmp/checksums.txt" "$base/checksums.txt"
 
