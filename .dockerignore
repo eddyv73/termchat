@@ -1,4 +1,8 @@
 bin
 data
+dist
 docs
 poc
+.git
+.github
+.env

@@ -1,13 +1,36 @@
+# Servidor de termchat.
+#
+#   docker compose up -d --build
+#   docker compose logs termchat      # muestra la huella del certificado
+#
+# Ajustes opcionales, por variable de entorno o en un archivo .env:
+#   TERMCHAT_BIND  interfaz donde publicar el puerto (por defecto 0.0.0.0;
+#                  usa 127.0.0.1 para pruebas en tu máquina)
+#   TERMCHAT_PORT  puerto en el host (por defecto 8443)
+#   TERMCHAT_OPEN  true = registro abierto, sin código de invitación
 services:
   termchat:
     build: .
+    image: termchat-server
     ports:
-      - "8443:8443"
+      - "${TERMCHAT_BIND:-0.0.0.0}:${TERMCHAT_PORT:-8443}:8443"
+    environment:
+      TERMCHAT_OPEN: "${TERMCHAT_OPEN:-false}"
+      TERMCHAT_MAX_FILE_MB: "${TERMCHAT_MAX_FILE_MB:-25}"
     volumes:
       # Base de datos, archivos, certificado y llave maestra. Respáldalo:
       # sin master.key los mensajes guardados no se pueden leer.
       - termchat-data:/data
+    healthcheck:
+      test: ["CMD", "/termchat-server", "-healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
     restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
 
 volumes:
   termchat-data:
