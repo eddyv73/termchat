@@ -16,8 +16,8 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
-	"termchat/internal/client"
-	"termchat/internal/proto"
+	"github.com/eddyv73/termchat/internal/client"
+	"github.com/eddyv73/termchat/internal/proto"
 )
 
 const (

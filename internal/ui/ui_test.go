@@ -12,25 +12,28 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 
-	"termchat/internal/client"
-	"termchat/internal/proto"
+	"github.com/eddyv73/termchat/internal/client"
+	"github.com/eddyv73/termchat/internal/proto"
 )
 
 // ---- Fake backend ----
 
 type fakeBackend struct {
-	server    string
-	calls     []string
-	refN      int
-	started   int
-	closed    int
-	loggedOut int
-	trusted   []string
-	loginErr  []error // consumed one per Login/Register call
-	offline   bool
-	uploads   []string
-	blobs     map[int64][]byte // what Fetch returns per file ID
-	fetchErr  error
+	server     string
+	calls      []string
+	refN       int
+	started    int
+	closed     int
+	loggedOut  int
+	trusted    []string
+	loginErr   []error // consumed one per Login/Register call
+	offline    bool
+	uploads    []string
+	blobs      map[int64][]byte // what Fetch returns per file ID
+	fetchErr   error
+	mustChange bool    // what Login answers in AuthResp.MustChangePassword
+	passErr    []error // consumed one per ChangePassword call
+	passwords  []string
 }
 
 func (f *fakeBackend) Fetch(id int64) ([]byte, error) {
@@ -62,7 +65,37 @@ func (f *fakeBackend) auth(name string) (proto.AuthResp, error) {
 			return proto.AuthResp{}, err
 		}
 	}
-	return proto.AuthResp{Token: "t", User: proto.User{ID: 1, Name: name}}, nil
+	return proto.AuthResp{Token: "t", User: proto.User{ID: 1, Name: name}, MustChangePassword: f.mustChange}, nil
+}
+
+func (f *fakeBackend) ChangePassword(old, new string) (proto.AuthResp, error) {
+	f.calls = append(f.calls, "password")
+	f.passwords = append(f.passwords, old+" -> "+new)
+	if len(f.passErr) > 0 {
+		err := f.passErr[0]
+		f.passErr = f.passErr[1:]
+		if err != nil {
+			return proto.AuthResp{}, err
+		}
+	}
+	f.mustChange = false
+	return proto.AuthResp{Token: "t2", User: proto.User{ID: 1, Name: "eddy"}}, nil
+}
+func (f *fakeBackend) Sessions() (string, error)      { return f.call("sessions") }
+func (f *fakeBackend) Revoke(s int64) (string, error) { return f.call("revoke %d", s) }
+func (f *fakeBackend) SetAdmin(u int64, on bool) (string, error) {
+	return f.call("set_admin %d %v", u, on)
+}
+func (f *fakeBackend) SetDisabled(u int64, on bool) (string, error) {
+	return f.call("set_disabled %d %v", u, on)
+}
+func (f *fakeBackend) ResetPassword(u int64) (string, error) { return f.call("reset_password %d", u) }
+func (f *fakeBackend) Rename(c int64, n string) (string, error) {
+	return f.call("rename %d %s", c, n)
+}
+func (f *fakeBackend) Kick(c, u int64) (string, error) { return f.call("kick %d %d", c, u) }
+func (f *fakeBackend) SetGroupAdmin(c, u int64, on bool) (string, error) {
+	return f.call("set_group_admin %d %d %v", c, u, on)
 }
 
 func (f *fakeBackend) Server() string { return f.server }
@@ -133,6 +166,10 @@ type harness struct {
 	m   *Model
 	fb  *fakeBackend
 	now time.Time
+	// patience is how long run waits for a command (default 40ms). Tests
+	// whose commands do real work (decoding a large image) raise it so they
+	// do not depend on the machine's speed or on the race detector.
+	patience time.Duration
 }
 
 // newMain returns a model already past login, sized w x h, with EvReady
@@ -211,7 +248,7 @@ func (hs *harness) run(cmd tea.Cmd) {
 		if msg != nil {
 			hs.run(hs.send(msg))
 		}
-	case <-time.After(40 * time.Millisecond):
+	case <-time.After(max(hs.patience, 40*time.Millisecond)):
 	}
 }
 
@@ -243,6 +280,7 @@ var keyCodes = map[string]tea.KeyPressMsg{
 	"pgup":      {Code: tea.KeyPgUp},
 	"pgdown":    {Code: tea.KeyPgDown},
 	"f1":        {Code: tea.KeyF1},
+	"backspace": {Code: tea.KeyBackspace},
 	"space":     {Code: tea.KeySpace, Text: " "},
 }
 
@@ -1426,9 +1464,9 @@ func TestSmallAndOddWindows(t *testing.T) {
 			for i := int64(1); i < 80; i++ {
 				us = append(us, proto.User{ID: i, Name: fmt.Sprintf("%s%d", wide, i), Online: i%2 == 0})
 			}
-			hs.m.dialog.fillMembers(hs.m, us)
+			hs.m.dialog.fillMembers(hs.m, us, []int64{1, 2})
 		}},
-		{"ayuda", func(hs *harness) { hs.m.dialog = helpDialog() }},
+		{"ayuda", func(hs *harness) { hs.m.dialog = helpDialog("v1.2.3") }},
 		{"imagen cargando", func(hs *harness) {
 			hs.fb.blobs = map[int64][]byte{70: pngBytes(quadrants(300, 120))}
 			hs.m.viewImage(imageMsg(60, 70, wide+long+".png"))
@@ -1450,6 +1488,57 @@ func TestSmallAndOddWindows(t *testing.T) {
 		{"código", func(hs *harness) { hs.m.dialog = inviteCodeDialog(long) }},
 		{"huella", func(hs *harness) {
 			hs.m.dialog = trustDialog("servidor.ejemplo.com:8443", strings.Repeat("0f", 32), closeDialog)
+		}},
+		{"cambiar contraseña", func(hs *harness) {
+			hs.m.menu = nil
+			hs.m.showPassword()
+			hs.m.dialog.err = "La contraseña nueva debe tener al menos 8 caracteres. " + long
+		}},
+		{"cambio obligatorio", func(hs *harness) {
+			hs.m.dialog = passwordDialog(hs.m, true, long)
+			hs.m.dialog.busy = "cambiando…"
+		}},
+		{"sesiones", func(hs *harness) {
+			hs.m.dialog = nil
+			hs.m.showSessions()
+			var ss []proto.Session
+			for i := int64(1); i < 40; i++ {
+				ss = append(ss, proto.Session{ID: i, Created: at(9, 0) - i*86400000*20, LastSeen: at(14, 0) - i*3600000,
+					Addr: "2001:0db8:85a3:0000:0000:8a2e:0370:7334", Current: i == 1})
+			}
+			hs.m.dialog.fillSessions(hs.m, ss)
+			hs.m.dialog.note = "Sesión cerrada. " + long
+		}},
+		{"confirmar sobre sesiones", func(hs *harness) { hs.m.confirmRevoke(hs.m.dialog.items[3]) }},
+		{"usuarios", func(hs *harness) {
+			hs.m.dialog = nil
+			for i := int64(100); i < 160; i++ {
+				hs.m.users[i] = proto.User{ID: i, Name: fmt.Sprintf("%s%d", wide, i), Online: i%2 == 0, Admin: i%3 == 0, Disabled: i%4 == 0}
+			}
+			hs.m.showUsers()
+			hs.m.dialog.setFocus(dfList)
+			hs.m.dialog.sel = 7
+		}},
+		{"menú de cuenta", func(hs *harness) { hs.send(keyMsg("enter")) }},
+		{"contraseña temporal", func(hs *harness) {
+			hs.m.menu = nil
+			hs.m.onTempPassword(proto.TempPasswordData{User: 100, Password: long}, "")
+		}},
+		{"miembros como admin", func(hs *harness) {
+			hs.m.dialog = nil
+			hs.ev(proto.EvConv, "", proto.Conversation{ID: 51, Kind: proto.KindGroup, Name: wide, Members: 2, Joined: true, Admin: true})
+			hs.m.showMembers(51)
+			hs.m.dialog.fillMembers(hs.m, []proto.User{{ID: 1, Name: "eddy"}, {ID: 60, Name: wide}, {ID: 2, Name: "ana", Disabled: true}}, []int64{1, 60})
+			hs.m.dialog.sel = 1
+		}},
+		{"menú de miembro", func(hs *harness) { hs.send(keyMsg("enter")) }},
+		{"renombrar", func(hs *harness) {
+			hs.m.menu = nil
+			hs.m.showRename(51)
+			hs.m.dialog.err = "Usa de 2 a 32 caracteres: a-z, 0-9, _ o -"
+		}},
+		{"expulsado", func(hs *harness) {
+			hs.ev(proto.EvConvGone, "", proto.ConvRef{Conv: 51})
 		}},
 		{"sin conexión", func(hs *harness) {
 			hs.m.dialog = nil

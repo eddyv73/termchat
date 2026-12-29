@@ -8,8 +8,8 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"termchat/internal/client"
-	"termchat/internal/proto"
+	"github.com/eddyv73/termchat/internal/client"
+	"github.com/eddyv73/termchat/internal/proto"
 )
 
 // openConv switches to a conversation and puts the focus in the input.
@@ -136,7 +136,9 @@ func (m *Model) confirmLeave(id int64) {
 	}
 	m.dialog = confirmDialog("Salir", text, "salir", func(m *Model) tea.Cmd {
 		m.dialog = nil
-		m.do(m.backend.Leave(id))
+		if ref, ok := m.do(m.backend.Leave(id)); ok {
+			m.pending[ref] = pendingReq{kind: "leave", conv: id}
+		}
 		return nil
 	})
 }
@@ -148,7 +150,7 @@ func (m *Model) showMembers(id int64) tea.Cmd {
 	}
 	m.dialog = membersDialog(m, c)
 	if c.Kind == proto.KindDM {
-		m.dialog.fillMembers(m, []proto.User{m.users[m.me.ID], m.users[c.Peer]})
+		m.dialog.fillMembers(m, []proto.User{m.users[m.me.ID], m.users[c.Peer]}, nil)
 		return nil
 	}
 	if _, err := m.backend.Members(id); err != nil {
@@ -217,10 +219,12 @@ func (m *Model) onUploadDone(msg uploadDoneMsg) {
 	m.say("Archivo enviado: " + msg.name)
 }
 
-// toLogin ends the session and returns to the login screen.
+// toLogin ends the session and returns to the login screen. Revoking the
+// session on the server needs the network, so it runs as a command.
 func (m *Model) toLogin(reason string) tea.Cmd {
-	if m.backend != nil {
-		m.backend.Logout()
+	var logout tea.Cmd
+	if b := m.backend; b != nil {
+		logout = func() tea.Msg { b.Logout(); return nil }
 	}
 	m.gen++
 	m.backend = nil
@@ -231,5 +235,5 @@ func (m *Model) toLogin(reason string) tea.Cmd {
 	m.login.busy = false
 	m.login.err = reason
 	m.login.fields[lfPass].Reset()
-	return m.login.focusCmd()
+	return tea.Batch(logout, m.login.focusCmd())
 }

@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"termchat/internal/proto"
+	"github.com/eddyv73/termchat/internal/proto"
 )
 
 // TestAgainstRealServer exercises the client against a running
@@ -257,5 +257,360 @@ func TestAgainstRealServer(t *testing.T) {
 	}
 	if _, err := again.Login(ctxT(t), "eddy", "secreto-eddy"); err != nil {
 		t.Fatalf("login: %v", err)
+	}
+
+	// ---- Accounts, sessions and administration ----
+
+	// await reads events until pred accepts one.
+	await := func(who string, ch <-chan Event, pred func(Event) bool) Event {
+		t.Helper()
+		timeout := time.After(15 * time.Second)
+		for {
+			select {
+			case ev := <-ch:
+				if pred(ev) {
+					return ev
+				}
+			case <-timeout:
+				t.Fatalf("%s: timeout esperando un evento", who)
+			}
+		}
+	}
+	// reply waits for the direct answer to a request.
+	reply := func(who string, ch <-chan Event, ref string, err error) Event {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("%s: no se pudo enviar: %v", who, err)
+		}
+		return await(who, ch, func(ev Event) bool { return ev.Ref == ref })
+	}
+	refused := func(who string, ev Event, codes ...string) {
+		t.Helper()
+		e, ok := ev.Data.(proto.ErrorData)
+		if !ok || ev.Type != proto.EvError || e.Message == "" {
+			t.Fatalf("%s: se esperaba un error, llegó %+v", who, ev)
+		}
+		for _, c := range codes {
+			if e.Code == c {
+				t.Logf("%s: rechazado con %s: %s", who, e.Code, e.Message)
+				return
+			}
+		}
+		t.Fatalf("%s: código de error inesperado: %+v", who, e)
+	}
+	// device is another client of an existing account, with its own config dir.
+	device := func(user, pass string) (*Client, proto.AuthResp, error) {
+		t.Helper()
+		c := New(addr, Options{ConfigDir: t.TempDir(), Backoff: func(int) time.Duration { return 50 * time.Millisecond }})
+		t.Cleanup(func() { c.Close(); c.Wait() })
+		var unk *UnknownCertError
+		if err := c.Check(ctxT(t)); errors.As(err, &unk) {
+			if err := c.Trust(unk.Fingerprint); err != nil {
+				t.Fatal(err)
+			}
+		}
+		resp, err := c.Login(ctxT(t), user, pass)
+		return c, resp, err
+	}
+	start := func(c *Client) chan Event {
+		ch := make(chan Event, 256)
+		c.Start(func(ev Event) { ch <- ev })
+		return ch
+	}
+	current := func(list []proto.Session) int64 {
+		t.Helper()
+		var id int64
+		for _, s := range list {
+			if s.ID == 0 || s.Created == 0 || s.LastSeen == 0 {
+				t.Fatalf("sesión incompleta: %+v", s)
+			}
+			if s.Current {
+				if id != 0 {
+					t.Fatalf("más de una sesión actual: %+v", list)
+				}
+				id = s.ID
+			}
+		}
+		if id == 0 {
+			t.Fatalf("ninguna sesión marcada como actual: %+v", list)
+		}
+		return id
+	}
+	anaID, eddyID := readyA.Me.ID, readyE.Me.ID
+
+	// Sessions: a second device of eddy lists them, the first revokes it.
+	dev2, _, err := device("eddy", "secreto-eddy")
+	if err != nil {
+		t.Fatalf("segundo dispositivo: %v", err)
+	}
+	ch2b := start(dev2)
+	next(t, ch2b, proto.EvReady)
+	ref, err = dev2.Sessions()
+	list2 := reply("dev2", ch2b, ref, err).Data.(proto.SessionsData).Sessions
+	id2 := current(list2)
+	if len(list2) < 2 {
+		t.Fatalf("eddy debía tener varias sesiones: %+v", list2)
+	}
+	t.Logf("sesiones de eddy: %+v", list2)
+	ref, err = eddy.Sessions()
+	idE := current(reply("eddy", chE, ref, err).Data.(proto.SessionsData).Sessions)
+	if idE == id2 {
+		t.Fatal("cada dispositivo debía ver como actual su propia sesión")
+	}
+	ref, err = eddy.Revoke(id2)
+	for _, s := range reply("eddy", chE, ref, err).Data.(proto.SessionsData).Sessions {
+		if s.ID == id2 {
+			t.Fatalf("la sesión revocada sigue en la lista: %+v", s)
+		}
+	}
+	next(t, ch2b, EvAuthFailed) // its socket is closed and the token no longer works
+	ref, err = eddy.Revoke(0)
+	if left := reply("eddy", chE, ref, err).Data.(proto.SessionsData).Sessions; len(left) != 1 || current(left) != idE {
+		t.Fatalf("tras cerrar las demás debía quedar solo la actual: %+v", left)
+	}
+
+	// Change password: the other sessions die, this one gets a fresh token
+	// (saved) and its connection keeps working.
+	dev3, _, err := device("eddy", "secreto-eddy")
+	if err != nil {
+		t.Fatalf("tercer dispositivo: %v", err)
+	}
+	ch3 := start(dev3)
+	next(t, ch3, proto.EvReady)
+	oldToken := eddy.Token()
+	if _, err := eddy.ChangePassword(ctxT(t), "no-es-esta", "clave-nueva-eddy"); !errors.As(err, &api) || api.Code != proto.ErrForbidden {
+		t.Fatalf("contraseña actual equivocada: %v", err)
+	}
+	if _, err := eddy.ChangePassword(ctxT(t), "secreto-eddy", "corta"); !errors.As(err, &api) || api.Code != proto.ErrBadRequest {
+		t.Fatalf("contraseña nueva demasiado corta: %v", err)
+	}
+	if eddy.Token() != oldToken {
+		t.Fatal("un cambio rechazado no debe tocar el token")
+	}
+	auth, err := eddy.ChangePassword(ctxT(t), "secreto-eddy", "clave-nueva-eddy")
+	if err != nil {
+		t.Fatalf("cambio de contraseña: %v", err)
+	}
+	if auth.Token == "" || auth.Token == oldToken || eddy.Token() != auth.Token || auth.MustChangePassword {
+		t.Fatalf("el cambio debía dar un token nuevo: %+v", auth.User)
+	}
+	if s, err := LoadSession(eddy.Dir()); err != nil || s == nil || s.Token != auth.Token || s.MustChange {
+		t.Fatalf("la sesión guardada debía tener el token nuevo: %+v %v", s, err)
+	}
+	next(t, ch3, EvAuthFailed)
+	// Whether or not the server dropped the socket of the old token, the
+	// client must end up connected with the new one, never logged out.
+	deadline := time.Now().Add(15 * time.Second)
+	for alive := false; !alive; {
+		if time.Now().After(deadline) {
+			t.Fatal("la conexión de eddy no siguió funcionando tras cambiar la contraseña")
+		}
+		ref, err := eddy.Send(gen, "sigo aquí")
+		if err != nil {
+			time.Sleep(50 * time.Millisecond)
+			continue
+		}
+		wait := time.After(2 * time.Second)
+		for waiting := true; waiting && !alive; {
+			select {
+			case ev := <-chE:
+				if ev.Type == EvAuthFailed {
+					t.Fatal("eddy quedó fuera tras cambiar su contraseña")
+				}
+				alive = ev.Ref == ref && ev.Type == proto.EvMessage
+			case <-wait:
+				waiting = false
+			}
+		}
+	}
+	if _, _, err := device("eddy", "secreto-eddy"); !errors.As(err, &api) || api.Code != proto.ErrAuth {
+		t.Fatalf("la contraseña vieja debía fallar: %v", err)
+	}
+	zombie := New(addr, Options{ConfigDir: eddy.Dir()})
+	zombie.Resume(Session{Token: oldToken})
+	chZ := start(zombie)
+	next(t, chZ, EvAuthFailed)
+	zombie.Wait()
+
+	// Reset password: ana gets a temporary one and must change it before
+	// anything else.
+	ref, err = eddy.ResetPassword(anaID)
+	temp := reply("eddy", chE, ref, err).Data.(proto.TempPasswordData)
+	if temp.User != anaID || len(temp.Password) < 8 {
+		t.Fatalf("contraseña temporal inesperada: usuario %d, %d caracteres", temp.User, len(temp.Password))
+	}
+	if _, _, err := device("ana", "secreto-ana"); !errors.As(err, &api) || api.Code != proto.ErrAuth {
+		t.Fatalf("tras el restablecimiento la contraseña vieja debía fallar: %v", err)
+	}
+	ana2, auth, err := device("ana", temp.Password)
+	if err != nil || !auth.MustChangePassword {
+		t.Fatalf("login con la temporal: must_change=%v %v", auth.MustChangePassword, err)
+	}
+	if s, _ := LoadSession(ana2.Dir()); s == nil || !s.MustChange {
+		t.Fatalf("la sesión guardada debía recordar el cambio pendiente: %+v", s)
+	}
+	chA2 := start(ana2)
+	next(t, chA2, EvAuthFailed) // nothing but the password change is allowed
+	ana2.Wait()
+	if _, err := ana2.ChangePassword(ctxT(t), temp.Password, "secreto-ana-2"); err != nil {
+		t.Fatalf("cambio obligatorio: %v", err)
+	}
+	if s, _ := LoadSession(ana2.Dir()); s == nil || s.MustChange || s.Token != ana2.Token() {
+		t.Fatalf("tras el cambio la sesión queda normal: %+v", s)
+	}
+	chA2 = start(ana2)
+	if r := next(t, chA2, proto.EvReady).Data.(proto.ReadyData); r.Me.ID != anaID {
+		t.Fatalf("ready de ana tras el cambio: %+v", r.Me)
+	}
+
+	// Server admin flag: EvOK to the admin, EvUser to everyone.
+	ref, err = eddy.SetAdmin(anaID, true)
+	if ev := reply("eddy", chE, ref, err); ev.Type != proto.EvOK {
+		refused("set_admin", ev)
+	}
+	await("ana", chA2, func(ev Event) bool {
+		u, ok := ev.Data.(proto.User)
+		return ok && ev.Type == proto.EvUser && u.ID == anaID && u.Admin
+	})
+	ref, err = eddy.SetAdmin(anaID, false)
+	if ev := reply("eddy", chE, ref, err); ev.Type != proto.EvOK {
+		refused("set_admin", ev)
+	}
+	await("ana", chA2, func(ev Event) bool {
+		u, ok := ev.Data.(proto.User)
+		return ok && ev.Type == proto.EvUser && u.ID == anaID && !u.Admin
+	})
+	// Not on oneself, and not by someone who is not an admin.
+	ref, err = eddy.SetAdmin(eddyID, false)
+	refused("set_admin propio", reply("eddy", chE, ref, err), proto.ErrForbidden, proto.ErrBadRequest, proto.ErrConflict)
+	ref, err = ana2.SetDisabled(eddyID, true)
+	refused("set_disabled sin permiso", reply("ana", chA2, ref, err), proto.ErrForbidden)
+	ref, err = ana2.ResetPassword(eddyID)
+	refused("reset_password sin permiso", reply("ana", chA2, ref, err), proto.ErrForbidden)
+
+	// Group administration: eddy created "equipo", so he is its admin.
+	ref, err = ana2.Rename(grp.ID, "de-ana")
+	refused("rename sin permiso", reply("ana", chA2, ref, err), proto.ErrForbidden)
+	ref, err = eddy.Rename(grp.ID, "Nombre Malo")
+	refused("rename inválido", reply("eddy", chE, ref, err), proto.ErrBadRequest)
+	ref, err = eddy.Rename(grp.ID, "equipo-2")
+	if cv, ok := reply("eddy", chE, ref, err).Data.(proto.Conversation); !ok || cv.ID != grp.ID || cv.Name != "equipo-2" || !cv.Admin {
+		t.Fatalf("conv tras renombrar: %+v", cv)
+	}
+	await("ana", chA2, func(ev Event) bool {
+		cv, ok := ev.Data.(proto.Conversation)
+		if ok && ev.Type == proto.EvConv && cv.ID == grp.ID && cv.Name == "equipo-2" {
+			if cv.Admin {
+				t.Fatalf("ana no administra el grupo: %+v", cv)
+			}
+			return true
+		}
+		return false
+	})
+	has := func(ids []int64, id int64) bool {
+		for _, x := range ids {
+			if x == id {
+				return true
+			}
+		}
+		return false
+	}
+	ref, err = eddy.Members(grp.ID)
+	if md := reply("eddy", chE, ref, err).Data.(proto.MembersData); len(md.Users) != 2 || !has(md.Admins, eddyID) || has(md.Admins, anaID) {
+		t.Fatalf("miembros y admins del grupo: %+v", md)
+	}
+	ref, err = eddy.SetGroupAdmin(grp.ID, anaID, true)
+	if md, ok := reply("eddy", chE, ref, err).Data.(proto.MembersData); !ok || md.Conv != grp.ID || !has(md.Admins, anaID) || !has(md.Admins, eddyID) {
+		t.Fatalf("admins tras nombrar a ana: %+v", md)
+	}
+	await("ana", chA2, func(ev Event) bool {
+		cv, ok := ev.Data.(proto.Conversation)
+		return ok && ev.Type == proto.EvConv && cv.ID == grp.ID && cv.Admin
+	})
+	ref, err = eddy.SetGroupAdmin(grp.ID, anaID, false)
+	if md, ok := reply("eddy", chE, ref, err).Data.(proto.MembersData); !ok || has(md.Admins, anaID) || !has(md.Admins, eddyID) {
+		t.Fatalf("admins tras quitar a ana: %+v", md)
+	}
+	// A group always keeps one admin.
+	ref, err = eddy.SetGroupAdmin(grp.ID, eddyID, false)
+	refused("último admin del grupo", reply("eddy", chE, ref, err), proto.ErrForbidden, proto.ErrBadRequest, proto.ErrConflict)
+	ref, err = ana2.Kick(grp.ID, eddyID)
+	refused("kick sin permiso", reply("ana", chA2, ref, err), proto.ErrForbidden)
+	ref, err = eddy.Kick(grp.ID, anaID)
+	if ev := reply("eddy", chE, ref, err); ev.Type != proto.EvOK {
+		refused("kick", ev)
+	}
+	await("ana", chA2, func(ev Event) bool {
+		g, ok := ev.Data.(proto.ConvRef)
+		return ok && ev.Type == proto.EvConvGone && g.Conv == grp.ID
+	})
+	ref, err = eddy.Members(grp.ID)
+	if md := reply("eddy", chE, ref, err).Data.(proto.MembersData); len(md.Users) != 1 {
+		t.Fatalf("tras quitar a ana queda uno: %+v", md)
+	}
+	// Nobody is removed from the general group, and it is not renamed.
+	ref, err = eddy.Kick(gen, anaID)
+	refused("kick en general", reply("eddy", chE, ref, err), proto.ErrForbidden, proto.ErrBadRequest)
+	ref, err = eddy.Rename(gen, "otro-nombre")
+	refused("rename de general", reply("eddy", chE, ref, err), proto.ErrForbidden, proto.ErrBadRequest)
+
+	// Disable: sessions die, login is refused with its own code.
+	ref, err = eddy.SetDisabled(anaID, true)
+	var gotOK, gotUser bool
+	await("eddy", chE, func(ev Event) bool {
+		if ev.Ref == ref {
+			if ev.Type != proto.EvOK {
+				refused("set_disabled", ev)
+			}
+			gotOK = true
+		}
+		if u, ok := ev.Data.(proto.User); ok && ev.Type == proto.EvUser && u.ID == anaID && u.Disabled {
+			gotUser = true
+		}
+		return gotOK && gotUser
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	next(t, chA2, EvAuthFailed)
+	if _, _, err := device("ana", "secreto-ana-2"); !errors.As(err, &api) || api.Code != proto.ErrDisabled || api.Message == "" {
+		t.Fatalf("una cuenta desactivada no entra: %v", err)
+	}
+	ref, err = eddy.SetDisabled(anaID, false)
+	if ev := reply("eddy", chE, ref, err); ev.Type != proto.EvOK {
+		refused("set_disabled", ev)
+	}
+	ana3, auth, err := device("ana", "secreto-ana-2")
+	if err != nil || auth.MustChangePassword {
+		t.Fatalf("la cuenta reactivada debía entrar: %+v %v", auth, err)
+	}
+	chA3 := start(ana3)
+	next(t, chA3, proto.EvReady)
+
+	// Logout revokes the token on the server, not only locally.
+	token := ana3.Token()
+	if err := ana3.Logout(ctxT(t)); err != nil {
+		t.Fatalf("logout: %v", err)
+	}
+	if s, _ := LoadSession(ana3.Dir()); s != nil || ana3.Token() != "" {
+		t.Fatal("logout no borró la sesión local")
+	}
+	ghost := New(addr, Options{ConfigDir: ana3.Dir()})
+	ghost.Resume(Session{Token: token})
+	chG := start(ghost)
+	next(t, chG, EvAuthFailed)
+	ghost.Wait()
+
+	// Rate limit, last because it locks this address out for a while.
+	limited := false
+	for i := 0; i < 40 && !limited; i++ {
+		_, err := again.Login(ctxT(t), "eddy", "ni-de-lejos")
+		if !errors.As(err, &api) {
+			t.Fatalf("login fallido %d: %v", i, err)
+		}
+		limited = api.Code == proto.ErrRateLimit && api.Status == 429 && api.Message != ""
+	}
+	if !limited {
+		t.Fatal("tras muchos intentos fallidos se esperaba rate_limit")
 	}
 }

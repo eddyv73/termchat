@@ -3,8 +3,8 @@ package ui
 import (
 	"time"
 
-	"termchat/internal/client"
-	"termchat/internal/proto"
+	"github.com/eddyv73/termchat/internal/client"
+	"github.com/eddyv73/termchat/internal/proto"
 )
 
 // mline is one rendered row of the message list.

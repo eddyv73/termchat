@@ -7,25 +7,36 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"termchat/internal/client"
-	"termchat/internal/proto"
+	"github.com/eddyv73/termchat/internal/client"
+	"github.com/eddyv73/termchat/internal/proto"
 )
 
 var cancelBtn = dlgButton{label: "cancelar", act: closeDialog}
 
-func userItem(m *Model, u proto.User) dlgItem {
+// personItem is the list row of a user: presence dot, "tú" and admin
+// badges, and disabled accounts faded with "(desactivada)".
+func personItem(m *Model, u proto.User, admin bool) dlgItem {
 	it := dlgItem{id: u.ID, label: clean(u.Name, false), dot: 2}
 	if u.Online {
 		it.dot = 1
 	}
-	switch {
-	case u.ID == m.me.ID:
-		it.hint = "tú"
-	case u.Admin:
-		it.hint = "admin"
+	if u.Disabled {
+		it.label += " (desactivada)"
+		it.dim = true
 	}
+	var badges []string
+	if u.ID == m.me.ID {
+		badges = append(badges, "tú")
+	}
+	if admin {
+		badges = append(badges, "admin")
+	}
+	it.hint = strings.Join(badges, " · ")
 	return it
 }
+
+// userItem badges the server administrators.
+func userItem(m *Model, u proto.User) dlgItem { return personItem(m, u, u.Admin) }
 
 // newChoiceDialog is what [+ nuevo] opens.
 func newChoiceDialog(m *Model) *dialog {
@@ -46,10 +57,7 @@ func newChoiceDialog(m *Model) *dialog {
 // setDialog swaps the open dialog and focuses its input, if any.
 func (m *Model) setDialog(d *dialog) tea.Cmd {
 	m.dialog = d
-	if d != nil && d.hasInput {
-		return d.input.Focus()
-	}
-	return nil
+	return d.focusCmd()
 }
 
 var nameRe = regexp.MustCompile(`^[a-z0-9_-]{2,32}$`)
@@ -140,34 +148,14 @@ func attachDialog(m *Model, c *conv) *dialog {
 }
 
 func membersDialog(m *Model, c *conv) *dialog {
-	d := &dialog{kind: dlgMembers, title: m.convLabel(c), conv: c.ID, hasList: true,
+	id := c.ID
+	d := &dialog{kind: dlgMembers, conv: id, hasList: true,
 		listTitle: "Miembros", emptyText: "cargando miembros…"}
-	switch c.Kind {
-	case proto.KindChannel:
-		d.text = []string{"Grupo."}
-		if c.Name == proto.GeneralChannel {
-			d.text = []string{"Grupo general: están todos los del servidor."}
-		}
-	case proto.KindGroup:
-		d.text = []string{"Grupo: se entra por invitación de un miembro."}
-		d.buttons = append(d.buttons, dlgButton{label: "invitar", act: func(m *Model) tea.Cmd {
-			var in []int64
-			for _, it := range m.dialog.items {
-				in = append(in, it.id)
-			}
-			return m.setDialog(inviteUserDialog(m, c.ID, in))
-		}})
-	default:
-		d.text = []string{"Conversación directa."}
-	}
-	d.buttons = append(d.buttons, dlgButton{label: "cerrar", act: closeDialog})
-	menu := func(m *Model, d *dialog, it dlgItem, x, y int) { m.openUserMenu(it.id, x, y) }
+	d.membersChrome(m, c)
+	menu := func(m *Model, d *dialog, it dlgItem, x, y int) { m.openMemberMenu(id, it.id, x, y) }
 	d.onMenu = menu
 	d.onPick = func(m *Model, d *dialog, it dlgItem) tea.Cmd {
-		x, y := m.w/2, m.h/2
-		if r, ok := m.find(rgDlgItem, 0, d.sel); ok {
-			x, y = r.x+4, r.y+1
-		}
+		x, y := m.itemMenuPos(d)
 		menu(m, d, it, x, y)
 		return nil
 	}
@@ -177,24 +165,45 @@ func membersDialog(m *Model, c *conv) *dialog {
 	return d
 }
 
-func (d *dialog) fillMembers(m *Model, users []proto.User) {
-	users = append([]proto.User(nil), users...)
+// fillMembers lists the members; admins are the ones who manage the group
+// (badge "admin").
+func (d *dialog) fillMembers(m *Model, users []proto.User, admins []int64) {
+	d.members = append([]proto.User(nil), users...)
+	d.admins = map[int64]bool{}
+	for _, id := range admins {
+		d.admins[id] = true
+	}
+	d.relistMembers(m)
+	if len(d.items) > 0 && d.focus != dfList {
+		d.focus = dfList
+	}
+}
+
+// relistMembers rebuilds the rows from the last list received and the live
+// user table (presence, disabled accounts).
+func (d *dialog) relistMembers(m *Model) {
+	var selID int64
+	if d.sel >= 0 && d.sel < len(d.items) {
+		selID = d.items[d.sel].id
+	}
+	users := append([]proto.User(nil), d.members...)
 	for i, u := range users {
-		// Presence comes from the live user table when we have it.
 		if known, ok := m.users[u.ID]; ok {
-			users[i].Online = known.Online
+			users[i].Online, users[i].Disabled = known.Online, known.Disabled
 		}
 	}
 	sortUsers(users)
 	d.items = nil
 	for _, u := range users {
-		d.items = append(d.items, userItem(m, u))
+		d.items = append(d.items, personItem(m, u, d.admins[u.ID]))
 	}
 	d.listTitle = "Miembros · " + strconv.Itoa(len(users))
 	d.emptyText = "Sin miembros."
 	d.sel = min(d.sel, max(len(d.items)-1, 0))
-	if len(d.items) > 0 {
-		d.focus = dfList
+	for i, it := range d.items {
+		if it.id == selID {
+			d.sel = i
+		}
 	}
 }
 
@@ -321,8 +330,13 @@ func trustDialog(server, fingerprint string, accept func(m *Model) tea.Cmd) *dia
 	return d
 }
 
-func helpDialog() *dialog {
+// helpDialog is the F1 reference; it also says which termchat this is.
+func helpDialog(version string) *dialog {
+	if version == "" {
+		version = "dev"
+	}
 	d := &dialog{kind: dlgHelp, title: "Atajos de teclado", hasList: true,
+		text:    []string{"termchat " + clean(version, false)},
 		buttons: []dlgButton{{label: "cerrar", act: closeDialog}}}
 	for _, kv := range Shortcuts {
 		d.items = append(d.items, dlgItem{label: kv[1], hint: kv[0]})
@@ -339,9 +353,10 @@ var Shortcuts = [][2]string{
 	{"esc", "Cerrar menú o panel; volver a escribir"},
 	{"ctrl+n", "Nuevo grupo o mensaje directo"},
 	{"ctrl+o", "Adjuntar un archivo"},
-	{"ctrl+g", "Miembros e información"},
+	{"ctrl+g", "Miembros del chat; administrar el grupo"},
 	{"ctrl+l", "Archivos del chat"},
-	{"ctrl+s", "Menú de sesión: invitación, cerrar sesión"},
+	{"f2", "Encender o apagar el sonido de mensajes nuevos"},
+	{"ctrl+s", "Menú de sesión: contraseña, sesiones, usuarios"},
 	{"alt+↑ / alt+↓", "Chat anterior o siguiente"},
 	{"pgup / pgdn", "Desplazar el historial"},
 	{"c", "Copiar el mensaje elegido"},

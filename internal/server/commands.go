@@ -8,7 +8,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"termchat/internal/proto"
+	"github.com/eddyv73/termchat/internal/proto"
 )
 
 const (
@@ -23,6 +23,9 @@ const (
 func (s *Server) dispatch(c *conn, env proto.Envelope) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if c.dead {
+		return // its session ended while this frame was in flight
+	}
 	if err := s.handleCmd(c, env); err != nil {
 		ae := s.toAPIErr(err)
 		c.enqueue(pack(proto.EvError, env.Ref, proto.ErrorData{Code: ae.Code, Message: ae.Msg}))
@@ -57,6 +60,22 @@ func (s *Server) handleCmd(c *conn, env proto.Envelope) error {
 		return s.cmdDelete(c, env)
 	case proto.CmdMkInvite:
 		return s.cmdMkInvite(c, env)
+	case proto.CmdSessions:
+		return s.cmdSessions(c, env)
+	case proto.CmdRevoke:
+		return s.cmdRevoke(c, env)
+	case proto.CmdSetAdmin:
+		return s.cmdSetAdmin(c, env)
+	case proto.CmdSetDisabled:
+		return s.cmdSetDisabled(c, env)
+	case proto.CmdResetPassword:
+		return s.cmdResetPassword(c, env)
+	case proto.CmdRename:
+		return s.cmdRename(c, env)
+	case proto.CmdKick:
+		return s.cmdKick(c, env)
+	case proto.CmdSetGroupAdmin:
+		return s.cmdSetGroupAdmin(c, env)
 	}
 	return errBadRequest("Comando desconocido: " + env.Type)
 }
@@ -199,6 +218,12 @@ func (s *Server) cmdCreate(c *conn, env proto.Envelope) error {
 			return err
 		}
 	}
+	if d.Kind == proto.KindGroup {
+		// The creator is the group's first admin.
+		if _, err := tx.Exec(`UPDATE members SET admin = 1 WHERE conv_id = ? AND user_id = ?`, id, c.user.ID); err != nil {
+			return err
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
@@ -254,7 +279,21 @@ func (s *Server) cmdLeave(c *conn, env proto.Envelope) error {
 	if conv.Kind == proto.KindChannel && conv.Name == proto.GeneralChannel {
 		return errForbidden("No se puede salir de #general.")
 	}
-	if _, err := s.db.Exec(`DELETE FROM members WHERE conv_id = ? AND user_id = ?`, conv.ID, c.user.ID); err != nil {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM members WHERE conv_id = ? AND user_id = ?`, conv.ID, c.user.ID); err != nil {
+		return err
+	}
+	if conv.Kind == proto.KindGroup {
+		// If the last admin just left, the longest-standing member takes over.
+		if err := ensureGroupAdmin(tx, conv.ID); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
 		return err
 	}
 	gone := proto.ConvRef{Conv: conv.ID}
@@ -373,18 +412,15 @@ func (s *Server) cmdMembers(c *conn, env proto.Envelope) error {
 	if err != nil {
 		return err
 	}
-	if _, err := s.requireMember(d.Conv, c.user.ID); err != nil {
-		return err
-	}
-	users, err := s.scanUsers(`SELECT u.id, u.name, u.admin FROM members m JOIN users u ON u.id = m.user_id
-		WHERE m.conv_id = ? ORDER BY u.name`, d.Conv)
+	conv, err := s.requireMember(d.Conv, c.user.ID)
 	if err != nil {
 		return err
 	}
-	for i := range users {
-		users[i].Online = s.online(users[i].ID)
+	md, err := s.membersData(conv)
+	if err != nil {
+		return err
 	}
-	c.enqueue(pack(proto.EvMembers, env.Ref, proto.MembersData{Conv: d.Conv, Users: users}))
+	c.enqueue(pack(proto.EvMembers, env.Ref, md))
 	return nil
 }
 
@@ -503,7 +539,7 @@ func (s *Server) cmdDelete(c *conn, env proto.Envelope) error {
 }
 
 func (s *Server) cmdMkInvite(c *conn, env proto.Envelope) error {
-	if !c.user.Admin {
+	if err := s.requireServerAdmin(c); err != nil {
 		return errForbidden("Solo un administrador puede crear invitaciones.")
 	}
 	code, err := newInviteCode()

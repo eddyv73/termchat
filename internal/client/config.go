@@ -55,6 +55,9 @@ type Session struct {
 	Server   string `json:"server"`
 	Username string `json:"username"`
 	Token    string `json:"token"`
+	// MustChange records AuthResp.MustChangePassword until the password is
+	// changed, so quitting in between does not skip the forced change.
+	MustChange bool `json:"must_change,omitempty"`
 }
 
 func sessionPath(dir string) string { return filepath.Join(dir, "session.json") }

@@ -29,7 +29,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 
-	"termchat/internal/proto"
+	"github.com/eddyv73/termchat/internal/proto"
 )
 
 const testToken = "tok-123"
@@ -46,14 +46,21 @@ type fakeServer struct {
 	lastReg  proto.RegisterReq
 	conns    []*websocket.Conn
 	accepted int
+	token    string   // the one valid token
+	password string   // the one valid password
+	revoked  []string // tokens passed to POST /api/logout
+	cmds     []string // administration commands received, as "type payload"
 }
 
 func newFakeServer(t *testing.T, tlsCfg *tls.Config, ln net.Listener) *fakeServer {
 	t.Helper()
-	f := &fakeServer{t: t, files: map[int64][]byte{}, names: map[int64]string{}, nextID: 100}
+	f := &fakeServer{t: t, files: map[int64][]byte{}, names: map[int64]string{}, nextID: 100,
+		token: testToken, password: "secreto123"}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/login", f.login)
 	mux.HandleFunc("POST /api/register", f.register)
+	mux.HandleFunc("POST /api/password", f.changePassword)
+	mux.HandleFunc("POST /api/logout", f.logout)
 	mux.HandleFunc("POST /api/files", f.upload)
 	mux.HandleFunc("GET /api/files/{id}", f.download)
 	mux.HandleFunc("GET /ws", f.ws)
@@ -96,11 +103,66 @@ func fail(w http.ResponseWriter, status int, code, msg string) {
 func (f *fakeServer) login(w http.ResponseWriter, r *http.Request) {
 	var req proto.LoginReq
 	json.NewDecoder(r.Body).Decode(&req)
-	if req.Password != "secreto123" {
+	f.mu.Lock()
+	token, password := f.token, f.password
+	f.mu.Unlock()
+	switch {
+	case req.Username == "lento":
+		w.WriteHeader(http.StatusTooManyRequests) // no body: the status alone must be understood
+		return
+	case req.Username == "baja":
+		fail(w, http.StatusForbidden, proto.ErrDisabled, "la cuenta está desactivada")
+		return
+	case req.Password == "temporal-1":
+		json.NewEncoder(w).Encode(proto.AuthResp{Token: token, User: proto.User{ID: 1, Name: req.Username}, MustChangePassword: true})
+		return
+	case req.Password != password:
 		fail(w, http.StatusUnauthorized, proto.ErrAuth, "usuario o contraseña incorrectos")
 		return
 	}
-	json.NewEncoder(w).Encode(proto.AuthResp{Token: testToken, User: proto.User{ID: 1, Name: req.Username}})
+	json.NewEncoder(w).Encode(proto.AuthResp{Token: token, User: proto.User{ID: 1, Name: req.Username}})
+}
+
+// changePassword behaves like the real server at its harshest: the old token
+// dies, and the sockets opened with it are closed, before the reply is sent.
+func (f *fakeServer) changePassword(w http.ResponseWriter, r *http.Request) {
+	if !f.authed(r) {
+		fail(w, http.StatusUnauthorized, proto.ErrAuth, "token inválido")
+		return
+	}
+	var req proto.PasswordReq
+	json.NewDecoder(r.Body).Decode(&req)
+	f.mu.Lock()
+	ok := req.Old == f.password || req.Old == "temporal-1"
+	f.mu.Unlock()
+	switch {
+	case !ok:
+		fail(w, http.StatusForbidden, proto.ErrForbidden, "la contraseña actual no es correcta")
+		return
+	case len(req.New) < 8 || req.New == req.Old:
+		fail(w, http.StatusBadRequest, proto.ErrBadRequest, "la contraseña nueva no sirve")
+		return
+	}
+	f.mu.Lock()
+	f.password = req.New
+	f.token += "-nuevo"
+	token := f.token
+	f.mu.Unlock()
+	f.dropConns()
+	time.Sleep(50 * time.Millisecond) // let the client notice and redial before it has the new token
+	json.NewEncoder(w).Encode(proto.AuthResp{Token: token, User: proto.User{ID: 1, Name: "eddy"}})
+}
+
+func (f *fakeServer) logout(w http.ResponseWriter, r *http.Request) {
+	if !f.authed(r) {
+		fail(w, http.StatusUnauthorized, proto.ErrAuth, "token inválido")
+		return
+	}
+	f.mu.Lock()
+	f.revoked = append(f.revoked, strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+	f.token = "revocado"
+	f.mu.Unlock()
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (f *fakeServer) register(w http.ResponseWriter, r *http.Request) {
@@ -116,10 +178,14 @@ func (f *fakeServer) register(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(proto.AuthResp{Token: testToken, User: proto.User{ID: 2, Name: strings.ToLower(req.Username)}})
 }
 
-func authed(r *http.Request) bool { return r.Header.Get("Authorization") == "Bearer "+testToken }
+func (f *fakeServer) authed(r *http.Request) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return r.Header.Get("Authorization") == "Bearer "+f.token
+}
 
 func (f *fakeServer) upload(w http.ResponseWriter, r *http.Request) {
-	if !authed(r) {
+	if !f.authed(r) {
 		fail(w, http.StatusUnauthorized, proto.ErrAuth, "token inválido")
 		return
 	}
@@ -136,7 +202,7 @@ func (f *fakeServer) upload(w http.ResponseWriter, r *http.Request) {
 }
 
 func (f *fakeServer) download(w http.ResponseWriter, r *http.Request) {
-	if !authed(r) {
+	if !f.authed(r) {
 		fail(w, http.StatusUnauthorized, proto.ErrAuth, "token inválido")
 		return
 	}
@@ -154,7 +220,7 @@ func (f *fakeServer) download(w http.ResponseWriter, r *http.Request) {
 }
 
 func (f *fakeServer) ws(w http.ResponseWriter, r *http.Request) {
-	if !authed(r) {
+	if !f.authed(r) {
 		fail(w, http.StatusUnauthorized, proto.ErrAuth, "token inválido")
 		return
 	}
@@ -206,10 +272,62 @@ func (f *fakeServer) ws(w http.ResponseWriter, r *http.Request) {
 			write(proto.EvConvGone, env.Ref, d)
 		case proto.CmdInvite:
 			write(proto.EvOK, env.Ref, nil)
+		case proto.CmdSessions, proto.CmdRevoke:
+			f.note(env)
+			write(proto.EvSessions, env.Ref, proto.SessionsData{Sessions: []proto.Session{
+				{ID: 9, Created: 1000, LastSeen: 2000, Addr: "10.1.1.1", Current: true},
+				{ID: 8, Created: 500, LastSeen: 600, Addr: "10.1.1.2"},
+			}})
+		case proto.CmdSetAdmin, proto.CmdSetDisabled:
+			f.note(env)
+			var d proto.SetFlagData
+			env.Unpack(&d)
+			if d.User == 1 {
+				write(proto.EvError, env.Ref, proto.ErrorData{Code: proto.ErrForbidden, Message: "no puedes cambiar tus propios permisos"})
+				break
+			}
+			write(proto.EvOK, env.Ref, nil)
+			write(proto.EvUser, "", proto.User{ID: d.User, Name: "ana",
+				Admin: env.Type == proto.CmdSetAdmin && d.On, Disabled: env.Type == proto.CmdSetDisabled && d.On})
+		case proto.CmdResetPassword:
+			f.note(env)
+			var d proto.UserRef
+			env.Unpack(&d)
+			write(proto.EvTempPassword, env.Ref, proto.TempPasswordData{User: d.User, Password: "temporal-1"})
+		case proto.CmdRename:
+			f.note(env)
+			var d proto.RenameData
+			env.Unpack(&d)
+			write(proto.EvConv, env.Ref, proto.Conversation{ID: d.Conv, Kind: proto.KindGroup, Name: d.Name, Members: 2, Joined: true, Admin: true})
+		case proto.CmdKick:
+			f.note(env)
+			write(proto.EvOK, env.Ref, nil)
+		case proto.CmdSetGroupAdmin:
+			f.note(env)
+			var d proto.GroupAdminData
+			env.Unpack(&d)
+			md := proto.MembersData{Conv: d.Conv, Users: []proto.User{{ID: 1, Name: "eddy"}, {ID: 2, Name: "ana", Disabled: true}}, Admins: []int64{1}}
+			if d.On {
+				md.Admins = append(md.Admins, d.User)
+			}
+			write(proto.EvMembers, env.Ref, md)
 		default:
 			write(proto.EvError, env.Ref, proto.ErrorData{Code: proto.ErrBadRequest, Message: "no entendí"})
 		}
 	}
+}
+
+// note records an administration command as "type payload".
+func (f *fakeServer) note(env proto.Envelope) {
+	f.mu.Lock()
+	f.cmds = append(f.cmds, strings.TrimSpace(env.Type+" "+string(env.Data)))
+	f.mu.Unlock()
+}
+
+func (f *fakeServer) noted() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.cmds...)
 }
 
 // trusted returns a client that already pinned the fake server.
@@ -387,11 +505,248 @@ func TestLoginErrorsAndSession(t *testing.T) {
 	if err != nil || s == nil || s.Token != testToken || s.Username != "eddy" || s.Server != f.addr() {
 		t.Fatalf("sesión guardada incorrecta: %+v %v", s, err)
 	}
-	if err := c.Logout(); err != nil {
+	if err := c.Logout(ctxT(t)); err != nil {
 		t.Fatal(err)
 	}
 	if s, _ := LoadSession(c.Dir()); s != nil || c.Token() != "" {
 		t.Fatal("logout no borró la sesión")
+	}
+	// The server was told, with the token that was in use.
+	f.mu.Lock()
+	revoked := append([]string(nil), f.revoked...)
+	f.mu.Unlock()
+	if len(revoked) != 1 || revoked[0] != testToken {
+		t.Fatalf("logout no llamó a /api/logout con el token: %v", revoked)
+	}
+	// A second logout has no token: nothing is sent.
+	if err := c.Logout(ctxT(t)); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	n := len(f.revoked)
+	f.mu.Unlock()
+	if n != 1 {
+		t.Fatalf("un logout sin sesión no debe llamar al servidor (%d llamadas)", n)
+	}
+
+	// Errors keep their code: rate limit (even without a body) and disabled.
+	if _, err := c.Login(ctxT(t), "lento", "x"); !errors.As(err, &api) || api.Code != proto.ErrRateLimit || api.Status != http.StatusTooManyRequests {
+		t.Fatalf("se esperaba rate_limit: %v", err)
+	}
+	if _, err := c.Login(ctxT(t), "baja", "x"); !errors.As(err, &api) || api.Code != proto.ErrDisabled || api.Error() != "la cuenta está desactivada" {
+		t.Fatalf("se esperaba disabled: %v", err)
+	}
+}
+
+func TestLogoutWithUnreachableServer(t *testing.T) {
+	f := newFakeServer(t, nil, nil)
+	c := trusted(t, f)
+	if _, err := c.Login(ctxT(t), "eddy", "secreto123"); err != nil {
+		t.Fatal(err)
+	}
+	f.close()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := c.Logout(ctx); err != nil {
+		t.Fatalf("sin servidor el logout local debe funcionar igual: %v", err)
+	}
+	if s, _ := LoadSession(c.Dir()); s != nil || c.Token() != "" {
+		t.Fatal("la sesión local debía borrarse aunque el servidor no responda")
+	}
+}
+
+func TestMustChangeAndChangePassword(t *testing.T) {
+	f := newFakeServer(t, nil, nil)
+	c := trusted(t, f)
+
+	// Without a session there is nothing to change.
+	var api *APIError
+	if _, err := c.ChangePassword(ctxT(t), "a", "b"); !errors.As(err, &api) || api.Code != proto.ErrAuth {
+		t.Fatalf("sin sesión se esperaba auth: %v", err)
+	}
+
+	// A temporary password logs in, flagged; the flag is saved with the session.
+	resp, err := c.Login(ctxT(t), "eddy", "temporal-1")
+	if err != nil || !resp.MustChangePassword {
+		t.Fatalf("login con contraseña temporal: %+v %v", resp, err)
+	}
+	if s, _ := LoadSession(c.Dir()); s == nil || !s.MustChange || s.Token != testToken {
+		t.Fatalf("la sesión guardada debía recordar el cambio pendiente: %+v", s)
+	}
+
+	ch := make(chan Event, 64)
+	c.Start(func(ev Event) { ch <- ev })
+	next(t, ch, proto.EvReady)
+
+	// Server-side refusals come back as they are and change nothing.
+	if _, err := c.ChangePassword(ctxT(t), "otra-cosa", "nueva-clave-1"); !errors.As(err, &api) || api.Code != proto.ErrForbidden {
+		t.Fatalf("contraseña actual mala: %v", err)
+	}
+	if _, err := c.ChangePassword(ctxT(t), "temporal-1", "corta"); !errors.As(err, &api) || api.Code != proto.ErrBadRequest {
+		t.Fatalf("contraseña nueva mala: %v", err)
+	}
+	if c.Token() != testToken {
+		t.Fatal("un cambio rechazado no debe tocar el token")
+	}
+
+	// Success: fresh token in memory and on disk, flag cleared. The server
+	// closed the socket of the old token; the loop must come back with the
+	// new one instead of giving up with EvAuthFailed.
+	resp, err = c.ChangePassword(ctxT(t), "temporal-1", "nueva-clave-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := testToken + "-nuevo"
+	if resp.Token != want || c.Token() != want {
+		t.Fatalf("token tras el cambio: resp=%q cliente=%q", resp.Token, c.Token())
+	}
+	s, err := LoadSession(c.Dir())
+	if err != nil || s == nil || s.Token != want || s.MustChange || s.Username != "eddy" {
+		t.Fatalf("sesión guardada tras el cambio: %+v %v", s, err)
+	}
+	if m := mode(t, sessionPath(c.Dir())); m != 0o600 {
+		t.Fatalf("session.json con permisos %o", m)
+	}
+	timeout := time.After(10 * time.Second)
+	for ready := false; !ready; {
+		select {
+		case ev := <-ch:
+			switch ev.Type {
+			case EvAuthFailed:
+				t.Fatal("la conexión se rindió con el token viejo")
+			case proto.EvReady:
+				ready = true
+			}
+		case <-timeout:
+			t.Fatal("la conexión no volvió tras cambiar la contraseña")
+		}
+	}
+	if _, err := c.Send(1, "sigo aquí"); err != nil {
+		t.Fatal(err)
+	}
+	if m := next(t, ch, proto.EvMessage).Data.(proto.Message); m.Text != "sigo aquí" {
+		t.Fatalf("mensaje tras el cambio: %+v", m)
+	}
+	// HTTP calls use the new token too.
+	if _, err := c.FetchFile(ctxT(t), 9999); !errors.As(err, &api) || api.Code != proto.ErrNotFound {
+		t.Fatalf("con el token nuevo se esperaba not_found: %v", err)
+	}
+	// The old password no longer logs in; the new one does.
+	if _, err := c.Login(ctxT(t), "eddy", "secreto123"); !errors.As(err, &api) || api.Code != proto.ErrAuth {
+		t.Fatalf("la contraseña vieja debía fallar: %v", err)
+	}
+	if resp, err := c.Login(ctxT(t), "eddy", "nueva-clave-1"); err != nil || resp.MustChangePassword {
+		t.Fatalf("login con la nueva: %+v %v", resp, err)
+	}
+}
+
+func TestSessionsAndAdministration(t *testing.T) {
+	f := newFakeServer(t, nil, nil)
+	c := trusted(t, f)
+	if _, err := c.Sessions(); !errors.Is(err, ErrNotConnected) {
+		t.Fatalf("sin conexión debía fallar: %v", err)
+	}
+	if _, err := c.Login(ctxT(t), "eddy", "secreto123"); err != nil {
+		t.Fatal(err)
+	}
+	ch := make(chan Event, 64)
+	c.Start(func(ev Event) { ch <- ev })
+	next(t, ch, proto.EvReady)
+	must := func(ref string, err error) string {
+		t.Helper()
+		if err != nil || ref == "" {
+			t.Fatalf("no se pudo enviar: %q %v", ref, err)
+		}
+		return ref
+	}
+
+	// Sessions and revoke: both answer with the list.
+	ref := must(c.Sessions())
+	ev := next(t, ch, proto.EvSessions)
+	ss := ev.Data.(proto.SessionsData).Sessions
+	if ev.Ref != ref || len(ss) != 2 || !ss[0].Current || ss[0].ID != 9 || ss[1].Addr != "10.1.1.2" || ss[1].LastSeen != 600 || ss[1].Created != 500 {
+		t.Fatalf("sesiones inesperadas: ref=%q %+v", ev.Ref, ss)
+	}
+	ref = must(c.Revoke(8))
+	if ev = next(t, ch, proto.EvSessions); ev.Ref != ref {
+		t.Fatalf("respuesta a revoke: %+v", ev)
+	}
+	must(c.Revoke(0))
+	next(t, ch, proto.EvSessions)
+
+	// Flags: EvOK to the sender, EvUser for everyone.
+	ref = must(c.SetAdmin(2, true))
+	if ev = next(t, ch, proto.EvOK); ev.Ref != ref {
+		t.Fatalf("ok de set_admin: %+v", ev)
+	}
+	if u := next(t, ch, proto.EvUser).Data.(proto.User); u.ID != 2 || !u.Admin || u.Disabled {
+		t.Fatalf("usuario tras set_admin: %+v", u)
+	}
+	must(c.SetDisabled(2, true))
+	if u := next(t, ch, proto.EvUser).Data.(proto.User); u.ID != 2 || !u.Disabled {
+		t.Fatalf("usuario tras set_disabled: %+v", u)
+	}
+	must(c.SetDisabled(2, false))
+	if u := next(t, ch, proto.EvUser).Data.(proto.User); u.Disabled {
+		t.Fatalf("usuario tras reactivar: %+v", u)
+	}
+	// Refused on oneself: EvError with the Ref and the code.
+	ref = must(c.SetAdmin(1, false))
+	ev = next(t, ch, proto.EvError)
+	if e := ev.Data.(proto.ErrorData); ev.Ref != ref || e.Code != proto.ErrForbidden || e.Message == "" {
+		t.Fatalf("error inesperado: %+v", ev)
+	}
+
+	ref = must(c.ResetPassword(2))
+	ev = next(t, ch, proto.EvTempPassword)
+	if tp := ev.Data.(proto.TempPasswordData); ev.Ref != ref || tp.User != 2 || tp.Password != "temporal-1" {
+		t.Fatalf("contraseña temporal inesperada: %+v", ev)
+	}
+
+	// Group administration.
+	ref = must(c.Rename(3, "equipo-nuevo"))
+	ev = next(t, ch, proto.EvConv)
+	if cv := ev.Data.(proto.Conversation); ev.Ref != ref || cv.ID != 3 || cv.Name != "equipo-nuevo" || !cv.Admin {
+		t.Fatalf("conv tras renombrar: %+v", ev)
+	}
+	ref = must(c.Kick(3, 2))
+	if ev = next(t, ch, proto.EvOK); ev.Ref != ref {
+		t.Fatalf("ok de kick: %+v", ev)
+	}
+	ref = must(c.SetGroupAdmin(3, 2, true))
+	ev = next(t, ch, proto.EvMembers)
+	md := ev.Data.(proto.MembersData)
+	if ev.Ref != ref || md.Conv != 3 || len(md.Admins) != 2 || md.Admins[1] != 2 || !md.Users[1].Disabled {
+		t.Fatalf("miembros tras set_group_admin: %+v", ev)
+	}
+	must(c.SetGroupAdmin(3, 2, false))
+	if md = next(t, ch, proto.EvMembers).Data.(proto.MembersData); len(md.Admins) != 1 {
+		t.Fatalf("miembros tras quitar admin: %+v", md)
+	}
+
+	// What went over the wire is exactly the contract.
+	want := []string{
+		`sessions`,
+		`revoke {"session":8}`,
+		`revoke {"session":0}`,
+		`set_admin {"user":2,"on":true}`,
+		`set_disabled {"user":2,"on":true}`,
+		`set_disabled {"user":2,"on":false}`,
+		`set_admin {"user":1,"on":false}`,
+		`reset_password {"user":2}`,
+		`rename {"conv":3,"name":"equipo-nuevo"}`,
+		`kick {"conv":3,"user":2}`,
+		`set_group_admin {"conv":3,"user":2,"on":true}`,
+		`set_group_admin {"conv":3,"user":2,"on":false}`,
+	}
+	got := f.noted()
+	if len(got) != len(want) {
+		t.Fatalf("comandos recibidos: %q", got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("comando %d = %q, se esperaba %q", i, got[i], want[i])
+		}
 	}
 }
 

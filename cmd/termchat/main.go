@@ -13,19 +13,28 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"termchat/internal/client"
-	"termchat/internal/ui"
+	"github.com/eddyv73/termchat/internal/client"
+	"github.com/eddyv73/termchat/internal/ui"
 )
+
+// version is set at build time: -ldflags "-X main.version=1.2.3".
+var version = "dev"
 
 func main() {
 	server := flag.String("server", "", "servidor al que conectarse, host:puerto (por defecto "+client.DefaultServer+")")
 	debug := flag.String("debug", "", "modo de prueba local: entra como este usuario sin pasar por el login (solo contra localhost)")
+	showVersion := flag.Bool("version", false, "muestra la versión y termina")
 	flag.Usage = func() {
-		fmt.Fprintf(flag.CommandLine.Output(), "Uso: termchat [-server host:puerto] [-debug nombre]\n\n")
+		fmt.Fprintf(flag.CommandLine.Output(), "Uso: termchat [-server host:puerto] [-debug nombre] [-version]\n\n")
 		flag.PrintDefaults()
 		fmt.Fprintf(flag.CommandLine.Output(), "\nLa configuración vive en ~/.config/termchat (o en $%s).\n", client.EnvConfigDir)
 	}
 	flag.Parse()
+
+	if *showVersion {
+		fmt.Println("termchat", version)
+		return
+	}
 
 	if *debug != "" {
 		target := client.DefaultServer
@@ -39,7 +48,8 @@ func main() {
 	}
 
 	opts := ui.Options{
-		Server: client.DefaultServer,
+		Server:  client.DefaultServer,
+		Version: version,
 		Connect: func(server string) ui.Backend {
 			return ui.NewClientBackend(client.New(server, client.Options{}))
 		},
@@ -59,6 +69,7 @@ func main() {
 		opts.Server = sess.Server
 		opts.Resume = ui.NewClientBackend(c)
 		opts.ResumeUser = sess.Username
+		opts.ResumeMustChange = sess.MustChange
 	}
 
 	m := ui.New(opts)

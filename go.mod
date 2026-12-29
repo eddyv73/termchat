@@ -1,4 +1,4 @@
-module termchat
+module github.com/eddyv73/termchat
 
 go 1.27.3
 

@@ -17,7 +17,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"termchat/internal/proto"
+	"github.com/eddyv73/termchat/internal/proto"
 )
 
 var (
@@ -50,13 +50,19 @@ func clientIP(r *http.Request) string {
 	return host
 }
 
-// allowAuth applies the per-IP limit on login/register attempts.
+// allowAuth applies the per-IP limit on login, register and password
+// attempts.
 func (s *Server) allowAuth(w http.ResponseWriter, r *http.Request) bool {
-	if s.limiter == nil || s.limiter.allow(clientIP(r)) {
+	return allow(w, s.limiter, clientIP(r))
+}
+
+// allow answers 429 ErrRateLimit when key is over l's limit.
+func allow(w http.ResponseWriter, l *rateLimiter, key string) bool {
+	if l == nil || l.allow(key) {
 		return true
 	}
 	w.Header().Set("Retry-After", "60")
-	writeErr(w, &apiErr{Code: proto.ErrForbidden, Msg: "Demasiados intentos. Espera un minuto.", Status: http.StatusTooManyRequests})
+	writeErr(w, errRateLimit())
 	return false
 }
 
@@ -76,21 +82,38 @@ func (s *Server) readJSON(w http.ResponseWriter, r *http.Request, v any) *apiErr
 	return nil
 }
 
-// authUser resolves the bearer token of a request.
-func (s *Server) authUser(r *http.Request) (proto.User, *apiErr) {
+// authUser resolves the bearer token of a request. A session that still
+// owes a password change is rejected unless allowMustChange is set (only
+// the endpoints that get the account out of that state set it).
+func (s *Server) authUser(r *http.Request, allowMustChange bool) (session, *apiErr) {
 	h := r.Header.Get("Authorization")
 	const prefix = "Bearer "
 	if len(h) <= len(prefix) || !strings.EqualFold(h[:len(prefix)], prefix) {
-		return proto.User{}, errAuth("Falta el token de sesión.")
+		return session{}, errAuth("Falta el token de sesión.")
 	}
-	u, ok, err := s.userByToken(strings.TrimSpace(h[len(prefix):]))
+	ses, ok, err := s.lookupSession(strings.TrimSpace(h[len(prefix):]), clientIP(r))
 	if err != nil {
-		return u, s.toAPIErr(err)
+		return ses, s.toAPIErr(err)
 	}
 	if !ok {
-		return u, errAuth("Sesión inválida. Inicia sesión de nuevo.")
+		return ses, errBadSession
 	}
-	return u, nil
+	if ses.MustChange && !allowMustChange {
+		return ses, errMustChange
+	}
+	return ses, nil
+}
+
+// checkNewPassword enforces the password rules shared by registration and
+// password changes.
+func checkNewPassword(p string) *apiErr {
+	if utf8.RuneCountInString(p) < minPasswordChars {
+		return errBadRequest("La contraseña debe tener al menos 8 caracteres.")
+	}
+	if len(p) > maxPasswordBytes {
+		return errBadRequest("La contraseña es demasiado larga.")
+	}
+	return nil
 }
 
 // hash runs argon2id with bounded parallelism (each run uses real memory).
@@ -118,12 +141,8 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, errBadRequest("El usuario debe tener de 2 a 24 caracteres: a-z, 0-9, _ o -."))
 		return
 	}
-	if utf8.RuneCountInString(req.Password) < minPasswordChars {
-		writeErr(w, errBadRequest("La contraseña debe tener al menos 8 caracteres."))
-		return
-	}
-	if len(req.Password) > maxPasswordBytes {
-		writeErr(w, errBadRequest("La contraseña es demasiado larga."))
+	if e := checkNewPassword(req.Password); e != nil {
+		writeErr(w, e)
 		return
 	}
 	if len(req.PubKey) > 256 {
@@ -145,7 +164,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Lock()
-	resp, err := s.createUser(name, pass, req.Invite, req.PubKey)
+	resp, err := s.createUser(name, pass, req.Invite, req.PubKey, clientIP(r))
 	s.mu.Unlock()
 	if err != nil {
 		writeErr(w, s.toAPIErr(err))
@@ -192,7 +211,7 @@ func (s *Server) registrationState(q rowQuerier, name, invite string) (first boo
 
 // createUser inserts the user, consumes the invite, joins #general, opens a
 // session and announces the newcomer. Caller holds s.mu.
-func (s *Server) createUser(name, pass, invite, pubkey string) (proto.AuthResp, error) {
+func (s *Server) createUser(name, pass, invite, pubkey, addr string) (proto.AuthResp, error) {
 	var resp proto.AuthResp
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -233,11 +252,8 @@ func (s *Server) createUser(name, pass, invite, pubkey string) (proto.AuthResp, 
 	if err := s.addMember(tx, general, id); err != nil {
 		return resp, err
 	}
-	token, th, err := newToken()
+	token, err := s.newSession(tx, id, addr)
 	if err != nil {
-		return resp, err
-	}
-	if _, err := tx.Exec(`INSERT INTO sessions(token_hash, user_id, created) VALUES(?, ?, ?)`, th, id, now); err != nil {
 		return resp, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -245,6 +261,7 @@ func (s *Server) createUser(name, pass, invite, pubkey string) (proto.AuthResp, 
 	}
 	resp = proto.AuthResp{Token: token, User: proto.User{ID: id, Name: name, Admin: first}}
 	s.log.Printf("usuario registrado: %s (id %d, admin=%v)", name, id, first)
+	s.known[id] = resp.User
 	s.broadcast(pack(proto.EvUser, "", resp.User))
 	s.notifyConv(general, nil, "")
 	return resp, nil
@@ -267,7 +284,9 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	name := strings.ToLower(strings.TrimSpace(req.Username))
 	var u proto.User
 	var pass string
-	err := s.db.QueryRow(`SELECT id, name, admin, pass FROM users WHERE name = ?`, name).Scan(&u.ID, &u.Name, &u.Admin, &pass)
+	var mustChange bool
+	err := s.db.QueryRow(`SELECT id, name, admin, disabled, must_change, pass FROM users WHERE name = ?`, name).
+		Scan(&u.ID, &u.Name, &u.Admin, &u.Disabled, &mustChange, &pass)
 	found := err == nil
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		writeErr(w, s.toAPIErr(err))
@@ -291,16 +310,141 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, bad)
 		return
 	}
-	token, th, err := newToken()
+	// Only someone who knows the password learns that the account is
+	// disabled. newSession checks again, atomically.
+	if u.Disabled {
+		writeErr(w, errDisabled())
+		return
+	}
+	if err := s.purgeExpiredSessions(); err != nil {
+		writeErr(w, s.toAPIErr(err))
+		return
+	}
+	token, err := s.newSession(s.db, u.ID, clientIP(r))
 	if err != nil {
 		writeErr(w, s.toAPIErr(err))
 		return
 	}
-	if _, err := s.db.Exec(`INSERT INTO sessions(token_hash, user_id, created) VALUES(?, ?, ?)`, th, u.ID, nowMillis()); err != nil {
+	writeJSON(w, http.StatusOK, proto.AuthResp{Token: token, User: u, MustChangePassword: mustChange})
+}
+
+// handlePassword changes the caller's password. Every other session of the
+// user is revoked and this one gets a new token, so a token that leaked
+// before the change is useless afterwards.
+func (s *Server) handlePassword(w http.ResponseWriter, r *http.Request) {
+	ses, e := s.authUser(r, true)
+	if e != nil {
+		writeErr(w, e)
+		return
+	}
+	// Both limits apply: the token alone must not allow guessing the
+	// current password at speed, from one address or from many.
+	if !s.allowAuth(w, r) || !allow(w, s.pwLimit, strconv.FormatInt(ses.User.ID, 10)) {
+		return
+	}
+	var req proto.PasswordReq
+	if e := s.readJSON(w, r, &req); e != nil {
+		writeErr(w, e)
+		return
+	}
+	if e := checkNewPassword(req.New); e != nil {
+		writeErr(w, e)
+		return
+	}
+	if req.New == req.Old {
+		writeErr(w, errBadRequest("La contraseña nueva debe ser distinta de la actual."))
+		return
+	}
+	var pass string
+	if err := s.db.QueryRow(`SELECT pass FROM users WHERE id = ?`, ses.User.ID).Scan(&pass); err != nil {
 		writeErr(w, s.toAPIErr(err))
 		return
 	}
-	writeJSON(w, http.StatusOK, proto.AuthResp{Token: token, User: u})
+	select {
+	case s.hashSem <- struct{}{}:
+	case <-r.Context().Done():
+		return
+	}
+	ok := len(req.Old) <= maxPasswordBytes && verifyPassword(pass, req.Old)
+	<-s.hashSem
+	if !ok {
+		// Not ErrAuth: for the client 401 means the token is dead.
+		writeErr(w, errForbidden("La contraseña actual no es correcta."))
+		return
+	}
+	newPass, err := s.hash(r, req.New)
+	if err != nil {
+		writeErr(w, s.toAPIErr(err))
+		return
+	}
+	s.mu.Lock()
+	token, err := s.changePassword(ses, pass, newPass, clientIP(r))
+	s.mu.Unlock()
+	if err != nil {
+		writeErr(w, s.toAPIErr(err))
+		return
+	}
+	writeJSON(w, http.StatusOK, proto.AuthResp{Token: token, User: ses.User})
+}
+
+// changePassword stores the new hash, rotates the token of the calling
+// session and revokes the rest. Caller holds s.mu.
+func (s *Server) changePassword(ses session, oldHash, newHash, addr string) (string, error) {
+	token, th, err := newToken()
+	if err != nil {
+		return "", err
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback()
+	// Matching the old hash makes two concurrent changes resolve to one.
+	res, err := tx.Exec(`UPDATE users SET pass = ?, must_change = 0 WHERE id = ? AND pass = ? AND disabled = 0`,
+		newHash, ses.User.ID, oldHash)
+	if err != nil {
+		return "", err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return "", errBadSession
+	}
+	res, err = tx.Exec(`UPDATE sessions SET token_hash = ?, last_seen = ?, addr = ? WHERE id = ? AND user_id = ?`,
+		th, s.nowMillis(), addr, ses.ID, ses.User.ID)
+	if err != nil {
+		return "", err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return "", errBadSession
+	}
+	if _, err := dbRevokeSessions(tx, ses.User.ID, ses.ID); err != nil {
+		return "", err
+	}
+	if err := tx.Commit(); err != nil {
+		return "", err
+	}
+	s.log.Printf("%s cambió su contraseña", ses.User.Name)
+	s.closeSessions(ses.User.ID, func(id int64) bool { return id != ses.ID }, "La contraseña cambió; inicia sesión de nuevo.")
+	return token, nil
+}
+
+func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	ses, e := s.authUser(r, true)
+	if e != nil {
+		writeErr(w, e)
+		return
+	}
+	s.mu.Lock()
+	_, err := s.db.Exec(`DELETE FROM sessions WHERE id = ?`, ses.ID)
+	if err == nil {
+		s.closeSessions(ses.User.ID, func(id int64) bool { return id == ses.ID }, "Sesión cerrada.")
+	}
+	s.mu.Unlock()
+	if err != nil {
+		writeErr(w, s.toAPIErr(err))
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // cleanFileName reduces a client-supplied name to a safe base name.
@@ -325,11 +469,12 @@ func cleanFileName(name string) (string, bool) {
 }
 
 func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
-	u, e := s.authUser(r)
+	ses, e := s.authUser(r, false)
 	if e != nil {
 		writeErr(w, e)
 		return
 	}
+	u := ses.User
 	convID, err := strconv.ParseInt(r.URL.Query().Get("conv"), 10, 64)
 	if err != nil {
 		writeErr(w, errBadRequest("Falta la conversación (conv)."))
@@ -438,11 +583,12 @@ func (s *Server) storeFile(u proto.User, convID int64, name string, data []byte)
 }
 
 func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
-	u, e := s.authUser(r)
+	ses, e := s.authUser(r, false)
 	if e != nil {
 		writeErr(w, e)
 		return
 	}
+	u := ses.User
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil {
 		writeErr(w, errBadRequest("Identificador de archivo inválido."))

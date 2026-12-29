@@ -15,6 +15,8 @@ import (
 	"path/filepath"
 	"sync"
 	"time"
+
+	"github.com/eddyv73/termchat/internal/proto"
 )
 
 // Config configures a Server.
@@ -30,11 +32,18 @@ type Config struct {
 	// AuthPerMinute limits login/register attempts per client IP.
 	// 0 means the default (20); a negative value disables the limit.
 	AuthPerMinute int
+	// Now is the clock used for sessions. nil means time.Now.
+	Now func() time.Time
+	// SyncInterval is how often live connections are checked against the
+	// database for changes made by the admin CLI. 0 means 2 seconds.
+	SyncInterval time.Duration
 	// Argon overrides the argon2id parameters (tests use cheap ones).
 	Argon *ArgonParams
 	// Logger receives operational logs. nil discards them.
 	Logger *log.Logger
 }
+
+const dbFileName = "termchat.db"
 
 const (
 	defaultMaxFileBytes = 25 << 20
@@ -59,8 +68,11 @@ type Server struct {
 	seal     *sealer
 	argon    ArgonParams
 	filesDir string
+	dbPath   string
 	maxFile  int64
-	limiter  *rateLimiter
+	now      func() time.Time
+	limiter  *rateLimiter // per client IP: login, register, password
+	pwLimit  *rateLimiter // per user: password changes
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -74,6 +86,9 @@ type Server struct {
 	mu     sync.Mutex
 	conns  map[int64]map[*conn]struct{}
 	closed bool
+	// known is the user list as last published to clients; syncTick diffs
+	// the database against it to find changes made by the admin CLI.
+	known map[int64]proto.User
 }
 
 // New opens (or creates) the data directory and database.
@@ -91,6 +106,8 @@ func New(cfg Config) (*Server, error) {
 		seal:      seal,
 		argon:     DefaultArgon,
 		filesDir:  filepath.Join(cfg.DataDir, "files"),
+		dbPath:    filepath.Join(cfg.DataDir, dbFileName),
+		now:       cfg.Now,
 		maxFile:   cfg.MaxFileBytes,
 		hashSem:   make(chan struct{}, maxParallelHashes),
 		uploadSem: make(chan struct{}, maxParallelUploads),
@@ -98,6 +115,9 @@ func New(cfg Config) (*Server, error) {
 	}
 	if s.log == nil {
 		s.log = log.New(io.Discard, "", 0)
+	}
+	if s.now == nil {
+		s.now = time.Now
 	}
 	if cfg.Argon != nil {
 		s.argon = *cfg.Argon
@@ -108,20 +128,32 @@ func New(cfg Config) (*Server, error) {
 	switch {
 	case cfg.AuthPerMinute == 0:
 		s.limiter = newRateLimiter(defaultAuthPerMin)
+		s.pwLimit = newRateLimiter(passwordPerMin)
 	case cfg.AuthPerMinute > 0:
 		s.limiter = newRateLimiter(cfg.AuthPerMinute)
+		s.pwLimit = newRateLimiter(min(cfg.AuthPerMinute, passwordPerMin))
 	}
 	if err := os.MkdirAll(s.filesDir, 0o700); err != nil {
 		return nil, err
 	}
-	if s.db, err = openDB(filepath.Join(cfg.DataDir, "termchat.db")); err != nil {
+	if s.db, err = openDB(s.dbPath); err != nil {
 		return nil, fmt.Errorf("abriendo la base de datos: %w", err)
 	}
 	if err := s.initStore(); err != nil {
 		s.db.Close()
 		return nil, err
 	}
+	if err := s.loadKnown(); err != nil {
+		s.db.Close()
+		return nil, err
+	}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
+	every := cfg.SyncInterval
+	if every <= 0 {
+		every = defaultSyncInterval
+	}
+	s.wg.Add(1)
+	go s.syncLoop(every)
 	return s, nil
 }
 
@@ -130,6 +162,8 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/register", s.method(http.MethodPost, s.handleRegister))
 	mux.HandleFunc("/api/login", s.method(http.MethodPost, s.handleLogin))
+	mux.HandleFunc("/api/password", s.method(http.MethodPost, s.handlePassword))
+	mux.HandleFunc("/api/logout", s.method(http.MethodPost, s.handleLogout))
 	mux.HandleFunc("/api/files", s.method(http.MethodPost, s.handleUpload))
 	mux.HandleFunc("/api/files/{id}", s.method(http.MethodGet, s.handleDownload))
 	mux.HandleFunc("/ws", s.method(http.MethodGet, s.handleWS))

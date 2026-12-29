@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -18,7 +19,7 @@ import (
 
 	"github.com/coder/websocket"
 
-	"termchat/internal/proto"
+	"github.com/eddyv73/termchat/internal/proto"
 )
 
 const testPass = "contrasena-segura"
@@ -36,10 +37,18 @@ type env struct {
 
 func newEnv(t *testing.T, mod func(*Config)) *env {
 	t.Helper()
-	dir := t.TempDir()
+	return newEnvAt(t, t.TempDir(), mod)
+}
+
+// newEnvAt starts a server on an existing data directory.
+func newEnvAt(t *testing.T, dir string, mod func(*Config)) *env {
+	t.Helper()
 	cfg := Config{DataDir: dir, MasterKey: testKey(), AuthPerMinute: -1, Argon: cheapArgon}
 	if mod != nil {
 		mod(&cfg)
+	}
+	if cfg.Logger == nil && testing.Verbose() {
+		cfg.Logger = log.New(testWriter{t}, "srv: ", 0)
 	}
 	srv, err := New(cfg)
 	if err != nil {
@@ -49,12 +58,17 @@ func newEnv(t *testing.T, mod func(*Config)) *env {
 	ts.TLS = &tls.Config{MinVersion: tls.VersionTLS13}
 	ts.StartTLS()
 	e := &env{t: t, srv: srv, ts: ts, dir: dir}
-	t.Cleanup(func() {
-		srv.Close()
-		ts.Close()
-	})
+	t.Cleanup(e.stop)
 	return e
 }
+
+// stop shuts the server down; safe to call more than once.
+func (e *env) stop() {
+	e.srv.Close()
+	e.ts.Close()
+}
+
+func logTo(w io.Writer) *log.Logger { return log.New(w, "", 0) }
 
 // postJSON returns the status and decodes the body into out (success) or
 // into the returned ErrorData (failure).
@@ -146,6 +160,7 @@ type wsClient struct {
 	backlog []proto.Envelope
 	wake    chan struct{}
 	done    chan struct{}
+	readErr error // why readLoop ended; valid once done is closed
 }
 
 var refSeq atomic.Int64
@@ -186,6 +201,7 @@ func (w *wsClient) readLoop() {
 	for {
 		_, data, err := w.c.Read(context.Background())
 		if err != nil {
+			w.readErr = err
 			return
 		}
 		var ev proto.Envelope
@@ -400,4 +416,195 @@ func (w *wsClient) drain(typ string) {
 		}
 	}
 	w.backlog = kept
+}
+
+// waitClosed asserts that the server closes this socket, with the status
+// it uses for sessions that are over.
+func (w *wsClient) waitClosed() {
+	w.t.Helper()
+	select {
+	case <-w.done:
+	case <-time.After(5 * time.Second):
+		w.t.Fatal("el servidor no cerró el socket")
+	}
+	if st := websocket.CloseStatus(w.readErr); st != websocket.StatusPolicyViolation {
+		w.t.Fatalf("cierre con estado %v (%v); se esperaba policy violation", st, w.readErr)
+	}
+}
+
+// stillOpen asserts that the socket works: a command gets its reply.
+func (w *wsClient) stillOpen() {
+	w.t.Helper()
+	w.ok(proto.CmdChannels, nil, proto.EvChannels, nil)
+}
+
+// dialFail attempts a WebSocket handshake that the server must reject and
+// returns the HTTP status and error code.
+func (e *env) dialFail(token string) (int, string) {
+	e.t.Helper()
+	req, _ := http.NewRequest(http.MethodGet, e.ts.URL+"/ws", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, body := e.do(req)
+	return resp.StatusCode, errCode(e.t, body)
+}
+
+// authPost posts JSON with a bearer token.
+func (e *env) authPost(token, path string, in, out any) (int, proto.ErrorData) {
+	e.t.Helper()
+	b, _ := json.Marshal(in)
+	req, _ := http.NewRequest(http.MethodPost, e.ts.URL+path, bytes.NewReader(b))
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, body := e.do(req)
+	var ed proto.ErrorData
+	switch {
+	case resp.StatusCode == http.StatusNoContent:
+	case resp.StatusCode/100 == 2:
+		if err := json.Unmarshal(body, out); err != nil {
+			e.t.Fatalf("POST %s: respuesta inválida %q: %v", path, body, err)
+		}
+	default:
+		if err := json.Unmarshal(body, &ed); err != nil || ed.Code == "" || ed.Message == "" {
+			e.t.Fatalf("POST %s: error sin ErrorData (%d): %q", path, resp.StatusCode, body)
+		}
+	}
+	return resp.StatusCode, ed
+}
+
+func (e *env) login(name, pass string) (proto.AuthResp, int, proto.ErrorData) {
+	e.t.Helper()
+	var a proto.AuthResp
+	st, ed := e.postJSON("/api/login", proto.LoginReq{Username: name, Password: pass}, &a)
+	return a, st, ed
+}
+
+func (e *env) mustLogin(name, pass string) proto.AuthResp {
+	e.t.Helper()
+	a, st, ed := e.login(name, pass)
+	if st != 200 {
+		e.t.Fatalf("login de %s: %d %+v", name, st, ed)
+	}
+	return a
+}
+
+// tokenStatus probes a token against an authenticated endpoint and returns
+// the HTTP status and error code (404 not_found means the token is good).
+func (e *env) tokenStatus(token string) (int, string) {
+	e.t.Helper()
+	resp, body := e.download(token, 999999)
+	return resp.StatusCode, errCode(e.t, body)
+}
+
+func (e *env) wantToken(token string, alive bool) {
+	e.t.Helper()
+	st, code := e.tokenStatus(token)
+	if alive && st != 404 {
+		e.t.Fatalf("el token debía seguir vivo: %d %s", st, code)
+	}
+	if !alive && (st != 401 || code != proto.ErrAuth) {
+		e.t.Fatalf("el token debía estar revocado (401 auth): %d %s", st, code)
+	}
+}
+
+// fakeClock is an adjustable clock for Config.Now.
+type fakeClock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func newFakeClock() *fakeClock { return &fakeClock{t: time.Now()} }
+
+func (c *fakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.t
+}
+
+func (c *fakeClock) add(d time.Duration) {
+	c.mu.Lock()
+	c.t = c.t.Add(d)
+	c.mu.Unlock()
+}
+
+// userEv waits for the next EvUser about one specific user.
+func (w *wsClient) userEv(id int64) proto.User {
+	w.t.Helper()
+	var u proto.User
+	_, ok := w.take(func(e proto.Envelope) bool {
+		if e.Type != proto.EvUser {
+			return false
+		}
+		var got proto.User
+		if e.Unpack(&got) != nil || got.ID != id {
+			return false
+		}
+		u = got
+		return true
+	}, 5*time.Second)
+	if !ok {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		w.t.Fatalf("no llegó EvUser del usuario %d; pendientes: %+v; err=%v", id, w.backlog, w.readErr)
+	}
+	return u
+}
+
+func (w *wsClient) members(conv int64) proto.MembersData {
+	w.t.Helper()
+	var md proto.MembersData
+	w.ok(proto.CmdMembers, proto.ConvRef{Conv: conv}, proto.EvMembers, &md)
+	return md
+}
+
+func (w *wsClient) sessions() []proto.Session {
+	w.t.Helper()
+	var sd proto.SessionsData
+	w.ok(proto.CmdSessions, nil, proto.EvSessions, &sd)
+	return sd.Sessions
+}
+
+func sameIDs(got []int64, want ...int64) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	seen := map[int64]int{}
+	for _, id := range got {
+		seen[id]++
+	}
+	for _, id := range want {
+		seen[id]--
+	}
+	for _, n := range seen {
+		if n != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// settle discards the given event types that were sent to this client so
+// far. Frames are ordered per connection, so after a round trip everything
+// the server queued before it has arrived.
+func (w *wsClient) settle(types ...string) {
+	w.t.Helper()
+	w.stillOpen()
+	for _, typ := range types {
+		w.drain(typ)
+	}
+}
+
+func settleAll(types []string, ws ...*wsClient) {
+	for _, w := range ws {
+		w.t.Helper()
+		w.settle(types...)
+	}
+}
+
+// testWriter sends server logs to the test log (go test -v).
+type testWriter struct{ t *testing.T }
+
+func (w testWriter) Write(p []byte) (int, error) {
+	w.t.Log(strings.TrimRight(string(p), "\n"))
+	return len(p), nil
 }

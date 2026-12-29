@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -9,16 +10,25 @@ import (
 
 	"github.com/coder/websocket"
 
-	"termchat/internal/proto"
+	"github.com/eddyv73/termchat/internal/proto"
 )
 
 // conn is one live WebSocket. Outbound frames go through a bounded queue
 // drained by its own goroutine, so one slow client never blocks the rest.
 type conn struct {
-	ws     *websocket.Conn
-	user   proto.User
-	out    chan []byte
-	cancel context.CancelFunc
+	ws      *websocket.Conn
+	user    proto.User // Admin/Disabled are kept current under Server.mu
+	session int64
+	out     chan []byte
+	cancel  context.CancelFunc
+
+	// Guarded by Server.mu. A dead connection is out of Server.conns: it
+	// receives no more events and its commands are ignored.
+	dead bool
+	// bye is closed (after byeReason is set) to make writeLoop flush the
+	// queue and close the socket from the server side.
+	bye       chan struct{}
+	byeReason string
 }
 
 // enqueue never blocks. A client whose queue is full is too far behind to
@@ -38,6 +48,9 @@ func (c *conn) writeLoop(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
+		case <-c.bye:
+			c.sayBye(ctx)
+			return
 		case frame := <-c.out:
 			wctx, cancel := context.WithTimeout(ctx, wsWriteTimeout)
 			err := c.ws.Write(wctx, websocket.MessageText, frame)
@@ -56,6 +69,28 @@ func (c *conn) writeLoop(ctx context.Context) {
 			}
 		}
 	}
+}
+
+// sayBye sends what is still queued (the reply to the command that ended
+// the session, typically) and then closes the socket with a policy-violation
+// status, which tells the client its session is over.
+func (c *conn) sayBye(ctx context.Context) {
+	defer c.cancel()
+	for {
+		select {
+		case frame := <-c.out:
+			wctx, cancel := context.WithTimeout(ctx, wsWriteTimeout)
+			err := c.ws.Write(wctx, websocket.MessageText, frame)
+			cancel()
+			if err != nil {
+				return
+			}
+			continue
+		default:
+		}
+		break
+	}
+	c.ws.Close(websocket.StatusPolicyViolation, c.byeReason)
 }
 
 // pack serializes one frame. Payload types are all plain structs, so a
@@ -141,11 +176,12 @@ func (s *Server) notifyConv(conv int64, origin *conn, ref string) {
 // ---- connection lifecycle ----
 
 func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
-	u, e := s.authUser(r)
+	ses, e := s.authUser(r, false)
 	if e != nil {
 		writeErr(w, e)
 		return
 	}
+	u := ses.User
 	ws, err := websocket.Accept(w, r, nil)
 	if err != nil {
 		return // Accept already answered the client
@@ -155,7 +191,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithCancel(s.ctx)
 	defer cancel()
-	c := &conn{ws: ws, user: u, out: make(chan []byte, wsQueueLen), cancel: cancel}
+	c := &conn{ws: ws, user: u, session: ses.ID, out: make(chan []byte, wsQueueLen), cancel: cancel, bye: make(chan struct{})}
 
 	s.mu.Lock()
 	if s.closed {
@@ -163,6 +199,21 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		ws.Close(websocket.StatusGoingAway, "el servidor se está apagando")
 		return
 	}
+	// The session may have been revoked, or the user's flags changed,
+	// between the HTTP check and this point; under the lock it is final.
+	fresh, alive, err := s.sessionUser(ses.ID)
+	if err != nil || !alive {
+		s.mu.Unlock()
+		if err != nil {
+			s.log.Printf("error interno: sesión de %s: %v", u.Name, err)
+			ws.Close(websocket.StatusInternalError, "error interno")
+		} else {
+			ws.Close(websocket.StatusPolicyViolation, "La sesión fue cerrada.")
+		}
+		return
+	}
+	u = fresh
+	c.user = u
 	first := !s.online(u.ID)
 	if s.conns[u.ID] == nil {
 		s.conns[u.ID] = make(map[*conn]struct{})
@@ -170,6 +221,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	s.conns[u.ID][c] = struct{}{}
 	ready, err := s.buildReady(u)
 	if err != nil {
+		c.dead = true
 		s.dropConn(c)
 		s.mu.Unlock()
 		s.log.Printf("error interno: ready para %s: %v", u.Name, err)
@@ -206,14 +258,52 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 
 	cancel()
 	s.mu.Lock()
-	s.dropConn(c)
-	if !s.online(u.ID) {
-		s.broadcast(pack(proto.EvPresence, "", proto.PresenceData{User: u.ID, Online: false}))
-	}
+	s.removeConn(c)
 	s.mu.Unlock()
 	if errors.Is(s.ctx.Err(), context.Canceled) {
 		ws.Close(websocket.StatusGoingAway, "el servidor se está apagando")
 	}
+}
+
+// removeConn takes c out of the live set and announces the user offline when
+// it was their last connection. Safe to call twice. Callers hold s.mu.
+func (s *Server) removeConn(c *conn) {
+	if c.dead {
+		return
+	}
+	c.dead = true
+	s.dropConn(c)
+	if !s.online(c.user.ID) {
+		s.broadcast(pack(proto.EvPresence, "", proto.PresenceData{User: c.user.ID, Online: false}))
+	}
+}
+
+// closeConn ends a connection from the server side: no more events reach
+// it, and its socket is closed once the frames already queued are written.
+// Callers hold s.mu.
+func (s *Server) closeConn(c *conn, reason string) {
+	if c.dead {
+		return
+	}
+	s.removeConn(c)
+	c.byeReason = reason
+	close(c.bye)
+}
+
+// sessionUser returns the user of a session that is still valid and allowed
+// to use the chat.
+func (s *Server) sessionUser(id int64) (proto.User, bool, error) {
+	var u proto.User
+	var mustChange bool
+	err := s.db.QueryRow(`SELECT u.id, u.name, u.admin, u.disabled, u.must_change FROM sessions s
+		JOIN users u ON u.id = s.user_id WHERE s.id = ?`, id).Scan(&u.ID, &u.Name, &u.Admin, &u.Disabled, &mustChange)
+	if errors.Is(err, sql.ErrNoRows) {
+		return u, false, nil
+	}
+	if err != nil {
+		return u, false, err
+	}
+	return u, !u.Disabled && !mustChange, nil
 }
 
 func (s *Server) dropConn(c *conn) {

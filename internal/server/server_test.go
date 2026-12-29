@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"termchat/internal/proto"
+	"github.com/eddyv73/termchat/internal/proto"
 )
 
 func TestRegisterLoginInvite(t *testing.T) {
@@ -736,11 +736,11 @@ func TestRateLimit(t *testing.T) {
 			t.Fatalf("intento %d: %d", i, st)
 		}
 	}
-	if st, ed := e.postJSON("/api/login", proto.LoginReq{Username: "nadie", Password: testPass}, &a); st != 429 || ed.Message == "" {
+	if st, ed := e.postJSON("/api/login", proto.LoginReq{Username: "nadie", Password: testPass}, &a); st != 429 || ed.Code != proto.ErrRateLimit || ed.Message == "" {
 		t.Fatalf("cuarto intento: %d %+v", st, ed)
 	}
-	if _, st, _ := e.tryRegister("ana", ""); st != 429 {
-		t.Fatalf("registro tras el límite: %d", st)
+	if _, st, ed := e.tryRegister("ana", ""); st != 429 || ed.Code != proto.ErrRateLimit {
+		t.Fatalf("registro tras el límite: %d %+v", st, ed)
 	}
 
 	// The bucket refills with time.

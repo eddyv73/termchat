@@ -6,8 +6,8 @@ import (
 	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
 
-	"termchat/internal/client"
-	"termchat/internal/proto"
+	"github.com/eddyv73/termchat/internal/client"
+	"github.com/eddyv73/termchat/internal/proto"
 )
 
 type screen int
@@ -58,9 +58,12 @@ type conv struct {
 
 // pendingReq remembers what a request Ref was for.
 type pendingReq struct {
-	kind string // "open", "note", "mark", "history"
+	kind string // "open", "note", "mark", "history", "leave", "rename", "kick"
 	note string
 	conv int64
+	// keep leaves the dialog that sent the request open when it succeeds
+	// (the note is shown inside it).
+	keep bool
 }
 
 // Options configure a Model.
@@ -73,6 +76,11 @@ type Options struct {
 	// the login screen is skipped.
 	Resume     Backend
 	ResumeUser string
+	// ResumeMustChange says the saved session still owes a password change
+	// (it was opened with a temporary password).
+	ResumeMustChange bool
+	// Version is shown in the help dialog.
+	Version string
 	// Now replaces time.Now (tests).
 	Now func() time.Time
 }
@@ -108,6 +116,12 @@ type Model struct {
 	noticeWarn bool
 	noticeAt   time.Time
 
+	// New-message bell.
+	blurred     bool // the terminal window lost focus
+	muted       bool
+	bellPending bool
+	bellAt      time.Time
+
 	menu   *menu
 	dialog *dialog
 
@@ -129,6 +143,10 @@ type (
 		gen  int
 		resp proto.AuthResp
 		err  error
+	}
+	passwordResultMsg struct {
+		gen int
+		err error
 	}
 	uploadDoneMsg struct {
 		gen  int
@@ -170,8 +188,13 @@ func New(opts Options) *Model {
 		m.gen++
 		m.backend = opts.Resume
 		m.me = proto.User{Name: opts.ResumeUser}
-		m.screen = screenMain
-		m.input.Focus()
+		if opts.ResumeMustChange {
+			// Nothing else until the temporary password is replaced.
+			m.dialog = passwordDialog(m, true, "")
+		} else {
+			m.screen = screenMain
+			m.input.Focus()
+		}
 	}
 	return m
 }
@@ -207,7 +230,7 @@ func (m *Model) Init() tea.Cmd {
 	if m.screen == screenMain {
 		m.startBackend()
 	} else {
-		cmds = append(cmds, m.login.focusCmd())
+		cmds = append(cmds, m.login.focusCmd(), m.dialog.focusCmd())
 	}
 	return tea.Batch(cmds...)
 }
@@ -246,12 +269,23 @@ func (m *Model) update(msg tea.Msg) tea.Cmd {
 		if msg.gen != m.gen {
 			return nil
 		}
-		return m.onEvent(msg.ev)
+		return tea.Batch(m.onEvent(msg.ev), m.takeBell())
+	case tea.FocusMsg:
+		m.blurred = false
+		return nil
+	case tea.BlurMsg:
+		m.blurred = true
+		return nil
 	case loginResultMsg:
 		if msg.gen != m.gen {
 			return nil
 		}
 		return m.onLoginResult(msg)
+	case passwordResultMsg:
+		if msg.gen != m.gen {
+			return nil
+		}
+		return m.onPasswordResult(msg)
 	case uploadDoneMsg:
 		if msg.gen == m.gen {
 			m.onUploadDone(msg)
@@ -293,7 +327,7 @@ func (m *Model) activeInput() *textinput.Model {
 	switch {
 	case m.dialog != nil:
 		if m.dialog.hasInput && m.dialog.focus == dfInput {
-			return &m.dialog.input
+			return m.dialog.in()
 		}
 		return nil
 	case m.screen == screenLogin:
@@ -369,3 +403,35 @@ func (m *Model) setFocus(f focusArea) tea.Cmd {
 }
 
 func (m *Model) cur() *conv { return m.convs[m.current] }
+
+// bellEvery is the shortest time between two bells, so a burst of messages
+// rings once.
+const bellEvery = 2 * time.Second
+
+// ring asks for the terminal bell for a message in c, unless the user is
+// already looking at that chat, sound is muted, or it rang a moment ago.
+func (m *Model) ring(c *conv) {
+	watching := c.ID == m.current && !m.blurred && m.screen == screenMain
+	if m.muted || watching || m.now().Sub(m.bellAt) < bellEvery {
+		return
+	}
+	m.bellPending, m.bellAt = true, m.now()
+}
+
+// takeBell returns the command that rings the bell if one is pending.
+func (m *Model) takeBell() tea.Cmd {
+	if !m.bellPending {
+		return nil
+	}
+	m.bellPending = false
+	return tea.Raw("\a")
+}
+
+// unreadTotal is the number of unread messages across all chats.
+func (m *Model) unreadTotal() int {
+	n := 0
+	for _, c := range m.convs {
+		n += c.Unread
+	}
+	return n
+}

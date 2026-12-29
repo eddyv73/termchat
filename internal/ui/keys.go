@@ -43,7 +43,15 @@ func (m *Model) onKey(msg tea.KeyPressMsg) tea.Cmd {
 		m.openAppMenu(1, 1)
 		return nil
 	case "f1":
-		m.dialog = helpDialog()
+		m.dialog = helpDialog(m.opts.Version)
+		return nil
+	case "f2":
+		m.muted = !m.muted
+		if m.muted {
+			m.say("Sonido de mensajes nuevos: apagado")
+		} else {
+			m.say("Sonido de mensajes nuevos: encendido")
+		}
 		return nil
 	case "ctrl+x":
 		m.contextMenu()

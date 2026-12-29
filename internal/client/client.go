@@ -23,7 +23,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 
-	"termchat/internal/proto"
+	"github.com/eddyv73/termchat/internal/proto"
 )
 
 // Local event types, delivered next to the proto.Ev* ones.
@@ -81,6 +81,9 @@ type Client struct {
 	backoff func(int) time.Duration
 
 	pinMu sync.Mutex
+	// authMu is held while the token is being replaced on the server
+	// (ChangePassword), so a reconnection never dials with the old one.
+	authMu sync.RWMutex
 
 	mu       sync.Mutex
 	token    string
@@ -190,21 +193,38 @@ func apiError(resp *http.Response) error {
 			e.Code = proto.ErrAuth
 		case http.StatusRequestEntityTooLarge:
 			e.Code = proto.ErrTooLarge
+		case http.StatusTooManyRequests:
+			e.Code = proto.ErrRateLimit
 		}
 	}
 	return e
 }
 
 func (c *Client) postJSON(ctx context.Context, path string, in, out any) error {
-	body, err := json.Marshal(in)
+	return c.post(ctx, path, "", in, out)
+}
+
+// post sends a JSON request (no body when in is nil), with a bearer token
+// when one is given, and decodes the reply into out unless out is nil.
+func (c *Client) post(ctx context.Context, path, token string, in, out any) error {
+	var body io.Reader
+	if in != nil {
+		b, err := json.Marshal(in)
+		if err != nil {
+			return err
+		}
+		body = bytes.NewReader(b)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.url(path), body)
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.url(path), bytes.NewReader(body))
-	if err != nil {
-		return err
+	if in != nil {
+		req.Header.Set("Content-Type", "application/json")
 	}
-	req.Header.Set("Content-Type", "application/json")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return c.netError(err)
@@ -212,6 +232,10 @@ func (c *Client) postJSON(ctx context.Context, path string, in, out any) error {
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		return apiError(resp)
+	}
+	if out == nil {
+		io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		return nil
 	}
 	return json.NewDecoder(resp.Body).Decode(out)
 }
@@ -261,7 +285,9 @@ func (c *Client) Register(ctx context.Context, username, password, invite string
 	return resp, c.adopt(resp)
 }
 
-// Login opens a session and saves it.
+// Login opens a session and saves it. After an admin reset the reply has
+// MustChangePassword set (also kept in the saved session): the caller must
+// get the password changed with ChangePassword before anything else.
 func (c *Client) Login(ctx context.Context, username, password string) (proto.AuthResp, error) {
 	var resp proto.AuthResp
 	if err := c.postJSON(ctx, "/api/login", proto.LoginReq{Username: username, Password: password}, &resp); err != nil {
@@ -274,20 +300,54 @@ func (c *Client) adopt(resp proto.AuthResp) error {
 	c.mu.Lock()
 	c.token, c.username = resp.Token, resp.User.Name
 	c.mu.Unlock()
-	if err := SaveSession(c.dir, Session{Server: c.server, Username: resp.User.Name, Token: resp.Token}); err != nil {
+	sess := Session{Server: c.server, Username: resp.User.Name, Token: resp.Token, MustChange: resp.MustChangePassword}
+	if err := SaveSession(c.dir, sess); err != nil {
 		return fmt.Errorf("no se pudo guardar la sesión: %w", err)
 	}
 	return nil
 }
 
-// Logout closes the connection, forgets the token and deletes the saved
-// session.
-func (c *Client) Logout() error {
+// ChangePassword changes the user's password. The server revokes every other
+// session and answers with a fresh token for this one: it replaces the old
+// token in memory and in the saved session, and the connection loop uses it
+// from its next (re)connection on.
+func (c *Client) ChangePassword(ctx context.Context, old, new string) (proto.AuthResp, error) {
+	var resp proto.AuthResp
+	c.authMu.Lock()
+	defer c.authMu.Unlock()
+	c.mu.Lock()
+	token, username := c.token, c.username
+	c.mu.Unlock()
+	if token == "" {
+		return resp, &APIError{Status: http.StatusUnauthorized, Code: proto.ErrAuth, Message: "no hay una sesión abierta"}
+	}
+	if err := c.post(ctx, "/api/password", token, proto.PasswordReq{Old: old, New: new}, &resp); err != nil {
+		return resp, err
+	}
+	if resp.Token == "" {
+		return resp, errors.New("el servidor no devolvió una sesión nueva")
+	}
+	if resp.User.Name == "" {
+		resp.User.Name = username
+	}
+	return resp, c.adopt(resp)
+}
+
+// Logout forgets the session locally (connection, token, saved session) and
+// then asks the server to revoke it. The local part always happens, also
+// when the server cannot be reached; an error revoking is not reported
+// because there is nothing left to do about it.
+func (c *Client) Logout(ctx context.Context) error {
 	c.Close()
 	c.mu.Lock()
+	token := c.token
 	c.token = ""
 	c.mu.Unlock()
-	return DeleteSession(c.dir)
+	err := DeleteSession(c.dir)
+	if token != "" {
+		c.post(ctx, "/api/logout", token, nil, nil)
+	}
+	return err
 }
 
 // Start opens the WebSocket and keeps it open, reconnecting with backoff.
@@ -334,10 +394,14 @@ func (c *Client) Wait() {
 func (c *Client) run(ctx context.Context, handler func(Event)) {
 	for attempt := 0; ; attempt++ {
 		handler(Event{Type: EvConnecting})
+		// Wait for a token replacement in flight (see ChangePassword).
+		c.authMu.RLock()
+		token := c.Token()
+		c.authMu.RUnlock()
 		dctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		conn, resp, err := websocket.Dial(dctx, "wss://"+c.server+"/ws", &websocket.DialOptions{
 			HTTPClient: c.http,
-			HTTPHeader: http.Header{"Authorization": {"Bearer " + c.Token()}},
+			HTTPHeader: http.Header{"Authorization": {"Bearer " + token}},
 		})
 		cancel()
 		if err == nil {
@@ -345,6 +409,14 @@ func (c *Client) run(ctx context.Context, handler func(Event)) {
 			err = c.serve(ctx, conn, handler)
 		} else {
 			if resp != nil && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) {
+				c.authMu.RLock()
+				replaced := c.Token() != token
+				c.authMu.RUnlock()
+				if replaced && ctx.Err() == nil {
+					// The token changed while dialing: try again with the new one.
+					attempt = -1
+					continue
+				}
 				if ctx.Err() == nil {
 					handler(Event{Type: EvAuthFailed, Err: errors.New("la sesión ya no es válida; vuelve a entrar")})
 				}
@@ -455,6 +527,10 @@ func decode(env proto.Envelope) (Event, error) {
 		ev.Data, err = unpack[proto.DeletedData](env)
 	case proto.EvInviteCode:
 		ev.Data, err = unpack[proto.InviteCodeData](env)
+	case proto.EvSessions:
+		ev.Data, err = unpack[proto.SessionsData](env)
+	case proto.EvTempPassword:
+		ev.Data, err = unpack[proto.TempPasswordData](env)
 	default:
 		err = fmt.Errorf("unknown event %q", env.Type)
 	}
@@ -531,3 +607,42 @@ func (c *Client) Delete(msg int64) (string, error) {
 }
 
 func (c *Client) MkInvite() (string, error) { return c.send(proto.CmdMkInvite, nil) }
+
+// Sessions asks for the user's open sessions (reply: proto.EvSessions).
+func (c *Client) Sessions() (string, error) { return c.send(proto.CmdSessions, nil) }
+
+// Revoke closes one of the user's sessions; 0 closes every session except
+// the current one (reply: proto.EvSessions with the updated list).
+func (c *Client) Revoke(session int64) (string, error) {
+	return c.send(proto.CmdRevoke, proto.RevokeData{Session: session})
+}
+
+// Server administration (server admins only).
+
+func (c *Client) SetAdmin(user int64, on bool) (string, error) {
+	return c.send(proto.CmdSetAdmin, proto.SetFlagData{User: user, On: on})
+}
+
+func (c *Client) SetDisabled(user int64, on bool) (string, error) {
+	return c.send(proto.CmdSetDisabled, proto.SetFlagData{User: user, On: on})
+}
+
+// ResetPassword replaces a user's password with a temporary one (reply:
+// proto.EvTempPassword).
+func (c *Client) ResetPassword(user int64) (string, error) {
+	return c.send(proto.CmdResetPassword, proto.UserRef{User: user})
+}
+
+// Group administration (group admins only).
+
+func (c *Client) Rename(conv int64, name string) (string, error) {
+	return c.send(proto.CmdRename, proto.RenameData{Conv: conv, Name: name})
+}
+
+func (c *Client) Kick(conv, user int64) (string, error) {
+	return c.send(proto.CmdKick, proto.InviteData{Conv: conv, User: user})
+}
+
+func (c *Client) SetGroupAdmin(conv, user int64, on bool) (string, error) {
+	return c.send(proto.CmdSetGroupAdmin, proto.GroupAdminData{Conv: conv, User: user, On: on})
+}

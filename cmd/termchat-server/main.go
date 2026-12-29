@@ -16,7 +16,7 @@ import (
 	"syscall"
 	"time"
 
-	"termchat/internal/server"
+	"github.com/eddyv73/termchat/internal/server"
 )
 
 func envStr(key, def string) string {
@@ -48,10 +48,13 @@ func envInt(key string, def int) int {
 	return def
 }
 
+// version is set at build time: -ldflags "-X main.version=1.2.3".
+var version = "dev"
+
 func main() {
 	log.SetFlags(log.LstdFlags)
 	flag.Usage = func() {
-		fmt.Fprintf(flag.CommandLine.Output(), "Uso: termchat-server [opciones]\n\nOpciones (cada una también por variable de entorno):\n")
+		fmt.Fprintf(flag.CommandLine.Output(), "Uso: termchat-server [opciones]\n     termchat-server [-data DIR] admin <orden>   (rescate; ver: termchat-server admin)\n\nOpciones (cada una también por variable de entorno):\n")
 		flag.PrintDefaults()
 		fmt.Fprintf(flag.CommandLine.Output(), "\nLlave maestra: variable %s (32 bytes en base64) o el archivo <data>/master.key,\nque se genera en el primer arranque.\n", server.MasterKeyEnv)
 	}
@@ -61,7 +64,29 @@ func main() {
 	maxMB := flag.Int("max-file-mb", envInt("TERMCHAT_MAX_FILE_MB", 25), "tamaño máximo de archivo en MB (env TERMCHAT_MAX_FILE_MB)")
 	certFile := flag.String("cert", envStr("TERMCHAT_CERT", ""), "certificado TLS en PEM; si falta se genera uno autofirmado (env TERMCHAT_CERT)")
 	keyFile := flag.String("key", envStr("TERMCHAT_KEY", ""), "llave privada TLS en PEM (env TERMCHAT_KEY)")
+	health := flag.Bool("healthcheck", false, "comprueba que el servidor local responde y termina (para Docker)")
+	showVersion := flag.Bool("version", false, "muestra la versión y termina")
 	flag.Parse()
+	if *showVersion {
+		fmt.Println("termchat-server", version)
+		return
+	}
+	if *health {
+		os.Exit(healthcheck(*addr))
+	}
+	if flag.Arg(0) == "admin" {
+		// Operator commands work on the data directory and exit; they do
+		// not start a server (see server.RunAdmin).
+		if flag.NArg() == 1 {
+			fmt.Print(server.AdminUsage)
+			return
+		}
+		if err := server.RunAdmin(*data, flag.Args()[1:], os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, "termchat-server admin:", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if flag.NArg() > 0 {
 		log.Fatalf("argumento inesperado: %s", flag.Arg(0))
 	}
@@ -114,7 +139,8 @@ func main() {
 		TLSNextProto: map[string]func(*http.Server, *tls.Conn, http.Handler){},
 	}
 
-	fmt.Printf("termchat-server escuchando en %s\n", ln.Addr())
+	log.Printf("termchat-server %s iniciado", version)
+	fmt.Printf("termchat-server %s escuchando en %s\n", version, ln.Addr())
 	fmt.Printf("Huella SHA-256 del certificado: %s\n", server.Fingerprint(cert))
 	if *open {
 		fmt.Println("Registro: abierto")
@@ -144,4 +170,31 @@ func main() {
 		log.Printf("cerrando la base de datos: %v", err)
 	}
 	log.Printf("servidor detenido")
+}
+
+// healthcheck does a TLS handshake against the local listener. The
+// certificate is not verified: this only asks "is the server accepting
+// connections", from inside the same container.
+func healthcheck(addr string) int {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "healthcheck:", err)
+		return 1
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		host = "127.0.0.1"
+	}
+	d := &tls.Dialer{
+		NetDialer: &net.Dialer{Timeout: 3 * time.Second},
+		Config:    &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS13},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	c, err := d.DialContext(ctx, "tcp", net.JoinHostPort(host, port))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "healthcheck:", err)
+		return 1
+	}
+	c.Close()
+	return 0
 }

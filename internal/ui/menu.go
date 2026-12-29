@@ -5,7 +5,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"termchat/internal/proto"
+	"github.com/eddyv73/termchat/internal/proto"
 )
 
 type menuItem struct {
@@ -100,12 +100,18 @@ func (m *Model) renderMenu(lines []string) {
 // ---- The menus ----
 
 func (m *Model) openAppMenu(x, y int) {
-	var items []menuItem
+	items := []menuItem{
+		{label: "Cambiar contraseña", act: (*Model).showPassword},
+		{label: "Sesiones abiertas", act: (*Model).showSessions},
+	}
 	if m.me.Admin {
-		items = append(items, menuItem{label: "Crear invitación", act: (*Model).makeInvite})
+		items = append(items,
+			menuItem{label: "Usuarios", act: (*Model).showUsers},
+			menuItem{label: "Crear invitación", act: (*Model).makeInvite},
+		)
 	}
 	items = append(items,
-		menuItem{label: "Atajos de teclado", act: func(m *Model) tea.Cmd { m.dialog = helpDialog(); return nil }},
+		menuItem{label: "Atajos de teclado", act: func(m *Model) tea.Cmd { m.dialog = helpDialog(m.opts.Version); return nil }},
 		menuItem{label: "Cerrar sesión", act: func(m *Model) tea.Cmd { return m.toLogin("") }},
 		menuItem{label: "Salir de termchat", act: func(m *Model) tea.Cmd { m.quit = true; return nil }},
 	)
@@ -142,6 +148,11 @@ func (m *Model) openMessageMenu(c *conv, i, x, y int) {
 			return nil
 		}})
 	}
+	if _, ok := m.users[msg.From]; ok && msg.From != m.me.ID && canKick(c) {
+		conv := c.ID
+		items = append(items, menuItem{label: "Quitar del grupo a " + clean(msg.FromName, false), danger: true,
+			act: func(m *Model) tea.Cmd { m.confirmKick(conv, msg.From); return nil }})
+	}
 	m.openMenu(x, y, "", items)
 }
 
@@ -171,6 +182,9 @@ func (m *Model) openConvMenu(id int64, x, y int) {
 			return nil
 		}})
 	}
+	if canRename(c) {
+		items = append(items, menuItem{label: "Renombrar grupo…", act: func(m *Model) tea.Cmd { return m.showRename(id) }})
+	}
 	if c.Kind == proto.KindGroup || (c.Kind == proto.KindChannel && c.Name != proto.GeneralChannel) {
 		items = append(items, menuItem{label: "Salir", danger: true, act: func(m *Model) tea.Cmd {
 			m.confirmLeave(id)
@@ -178,16 +192,4 @@ func (m *Model) openConvMenu(id int64, x, y int) {
 		}})
 	}
 	m.openMenu(x, y, m.convLabel(c), items)
-}
-
-// openUserMenu is the menu for a person (members panel).
-func (m *Model) openUserMenu(id int64, x, y int) {
-	u, ok := m.users[id]
-	if !ok || id == m.me.ID {
-		return
-	}
-	m.openMenu(x, y, clean(u.Name, false), []menuItem{
-		{label: "Mensaje directo", act: func(m *Model) tea.Cmd { m.startDM(id); return nil }},
-		{label: "Invitar a grupo…", act: func(m *Model) tea.Cmd { m.dialog = pickGroupDialog(m, id); return nil }},
-	})
 }

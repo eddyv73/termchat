@@ -14,7 +14,7 @@ import (
 	"strconv"
 	"strings"
 
-	"termchat/internal/proto"
+	"github.com/eddyv73/termchat/internal/proto"
 )
 
 // DefaultDownloadDir is ~/Downloads/termchat.

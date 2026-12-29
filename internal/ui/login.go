@@ -7,7 +7,7 @@ import (
 	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
 
-	"termchat/internal/client"
+	"github.com/eddyv73/termchat/internal/client"
 )
 
 // Login form fields and the two controls after them.
@@ -202,14 +202,27 @@ func (m *Model) onLoginResult(msg loginResultMsg) tea.Cmd {
 			})
 			return nil
 		}
-		l.err = msg.err.Error()
+		l.err = errText(msg.err)
 		return nil
 	}
+	typed := l.fields[lfPass].Value()
 	l.fields[lfPass].Reset()
 	l.fields[lfInvite].Reset()
 	l.err = ""
-	m.resetChat()
 	m.me = msg.resp.User
+	if msg.resp.MustChangePassword {
+		// Logged in with a temporary password: the main screen waits until
+		// it is replaced. The connection is not opened before that.
+		return m.setDialog(passwordDialog(m, true, typed))
+	}
+	return m.enterMain()
+}
+
+// enterMain shows the main screen and opens the connection.
+func (m *Model) enterMain() tea.Cmd {
+	me := m.me
+	m.resetChat()
+	m.me = me
 	m.screen = screenMain
 	m.startBackend()
 	return m.setFocus(focusInput)

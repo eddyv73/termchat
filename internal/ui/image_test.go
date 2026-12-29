@@ -12,11 +12,12 @@ import (
 	"image/png"
 	"strings"
 	"testing"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 
-	"termchat/internal/proto"
+	"github.com/eddyv73/termchat/internal/proto"
 )
 
 var (
@@ -425,6 +426,7 @@ func TestImagePopupShapes(t *testing.T) {
 		81: pngBytes(quadrants(100, 1200)), // very tall
 	}
 	cols, rows := 100-2-4, 30-4-2 // what the popup leaves for the picture
+	hs.patience = 5 * time.Second // decoding 1200 px is slow under -race
 
 	hs.run(hs.m.viewImage(imageMsg(90, 80, "ancha.png")))
 	dr := hs.m.imgDraw

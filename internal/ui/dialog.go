@@ -6,6 +6,8 @@ import (
 
 	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
+
+	"github.com/eddyv73/termchat/internal/proto"
 )
 
 type dlgKind int
@@ -24,6 +26,11 @@ const (
 	dlgTrust
 	dlgHelp
 	dlgImage
+	dlgPassword
+	dlgSessions
+	dlgUsers
+	dlgTempPassword
+	dlgRename
 )
 
 type dlgFocus int
@@ -40,6 +47,7 @@ type dlgItem struct {
 	hint    string // dim text on the right
 	dot     int    // 0 none, 1 online, 2 offline
 	checked bool
+	dim     bool                   // shown faded (a disabled account)
 	act     func(m *Model) tea.Cmd // optional: what Enter/click does on this item
 }
 
@@ -48,8 +56,15 @@ type dlgButton struct {
 	act   func(m *Model) tea.Cmd
 }
 
+// dlgField is one labelled input of a form dialog.
+type dlgField struct {
+	label string
+	input textinput.Model
+}
+
 // dialog is the one modal used for every panel: optional text, optional
-// text input, optional (multi-select) list, optional buttons.
+// text input (or a form of several), optional (multi-select) list, optional
+// buttons.
 type dialog struct {
 	kind  dlgKind
 	title string
@@ -58,10 +73,24 @@ type dialog struct {
 	ref   string // request whose reply belongs to this dialog
 	err   string
 	busy  string
+	note  string // result of the last action, shown where errors go
+
+	// parent is the dialog this one was opened from: closing returns to it.
+	parent *dialog
+	// sticky dialogs ignore clicks outside them; locked ones cannot be
+	// dismissed at all (only their buttons act).
+	sticky, locked bool
 
 	hasInput   bool
 	input      textinput.Model
 	inputLabel string
+	// Members panel: the last list received and who administers the group.
+	members []proto.User
+	admins  map[int64]bool
+
+	// fields replaces the single input with a form: one row per field.
+	fields []dlgField
+	field  int
 
 	hasList   bool
 	listTitle string
@@ -85,7 +114,51 @@ type dialog struct {
 	onMenu   func(m *Model, d *dialog, it dlgItem, x, y int) // right click / menu key
 }
 
-func closeDialog(m *Model) tea.Cmd { m.dialog = nil; return nil }
+// closeDialog closes the open dialog, going back to the one it was opened
+// from when there is one.
+func closeDialog(m *Model) tea.Cmd {
+	if m.dialog == nil {
+		return nil
+	}
+	m.dialog = m.dialog.parent
+	return m.dialog.focusCmd()
+}
+
+// in is the text input that has (or would get) the focus.
+func (d *dialog) in() *textinput.Model {
+	if len(d.fields) > 0 {
+		return &d.fields[min(max(d.field, 0), len(d.fields)-1)].input
+	}
+	return &d.input
+}
+
+// focusCmd makes the inputs match the dialog's focus.
+func (d *dialog) focusCmd() tea.Cmd {
+	if d == nil {
+		return nil
+	}
+	return d.setFocus(d.focus)
+}
+
+// find returns the first dialog of a kind among d and the ones under it.
+func (d *dialog) find(kind dlgKind) *dialog {
+	for ; d != nil; d = d.parent {
+		if d.kind == kind {
+			return d
+		}
+	}
+	return nil
+}
+
+// byRef returns the dialog waiting for the reply to ref.
+func (d *dialog) byRef(ref string) *dialog {
+	for ; d != nil && ref != ""; d = d.parent {
+		if d.ref == ref {
+			return d
+		}
+	}
+	return nil
+}
 
 func newInput(placeholder string) textinput.Model {
 	in := textinput.New()
@@ -125,13 +198,23 @@ func (d *dialog) sections() []dlgFocus {
 
 func (d *dialog) setFocus(f dlgFocus) tea.Cmd {
 	d.focus = f
-	if d.hasInput {
-		if f == dfInput {
-			return d.input.Focus()
-		}
-		d.input.Blur()
+	if !d.hasInput {
+		return nil
+	}
+	d.input.Blur()
+	for i := range d.fields {
+		d.fields[i].input.Blur()
+	}
+	if f == dfInput {
+		return d.in().Focus()
 	}
 	return nil
+}
+
+// setField focuses field i of a form.
+func (d *dialog) setField(i int) tea.Cmd {
+	d.field = min(max(i, 0), max(len(d.fields)-1, 0))
+	return d.setFocus(dfInput)
 }
 
 func (d *dialog) cycle(step int) tea.Cmd {
@@ -145,7 +228,18 @@ func (d *dialog) cycle(step int) tea.Cmd {
 			at = i
 		}
 	}
-	return d.setFocus(s[(at+step+len(s))%len(s)])
+	// A form is walked field by field before leaving it.
+	if n := len(d.fields); n > 0 && d.focus == dfInput && d.field+step >= 0 && d.field+step < n {
+		return d.setField(d.field + step)
+	}
+	next := s[(at+step+len(s))%len(s)]
+	if next == dfInput && len(d.fields) > 0 {
+		d.field = 0
+		if step < 0 {
+			d.field = len(d.fields) - 1
+		}
+	}
+	return d.setFocus(next)
 }
 
 func (d *dialog) scrollBy(n int) {
@@ -177,6 +271,9 @@ func (d *dialog) checkedIDs() []int64 {
 }
 
 func (d *dialog) setPresence(user int64, online bool) {
+	if d.parent != nil {
+		d.parent.setPresence(user, online)
+	}
 	for i := range d.items {
 		if d.items[i].id == user && d.items[i].dot != 0 {
 			d.items[i].dot = 2
@@ -218,8 +315,10 @@ func (m *Model) dialogKey(msg tea.KeyPressMsg) tea.Cmd {
 	key := msg.String()
 	switch key {
 	case "esc":
-		m.dialog = nil
-		return nil
+		if d.locked {
+			return nil
+		}
+		return closeDialog(m)
 	case "tab":
 		return d.cycle(1)
 	case "shift+tab":
@@ -232,19 +331,32 @@ func (m *Model) dialogKey(msg tea.KeyPressMsg) tea.Cmd {
 	case dfInput:
 		switch key {
 		case "enter":
+			if d.field < len(d.fields)-1 {
+				return d.setField(d.field + 1)
+			}
 			if d.onSubmit != nil {
 				return d.onSubmit(m, d)
 			}
 			return d.cycle(1)
 		case "down":
-			if d.hasList && len(d.items) > 0 {
+			switch {
+			case d.field < len(d.fields)-1:
+				return d.setField(d.field + 1)
+			case d.hasList && len(d.items) > 0:
 				return d.setFocus(dfList)
+			case len(d.fields) > 0 && len(d.buttons) > 0:
+				return d.setFocus(dfButtons)
 			}
 			return nil
+		case "up":
+			if len(d.fields) > 0 {
+				return d.setField(d.field - 1)
+			}
 		}
-		d.err = ""
+		d.err, d.note = "", ""
 		var cmd tea.Cmd
-		d.input, cmd = d.input.Update(msg)
+		in := d.in()
+		*in, cmd = in.Update(msg)
 		return cmd
 	case dfList:
 		switch key {
@@ -301,8 +413,14 @@ func (m *Model) dialogClick(r region, right bool, x, y int) tea.Cmd {
 	d := m.dialog
 	switch r.kind {
 	case rgBackdrop, rgNone:
-		m.dialog = nil
+		if d.sticky || d.locked {
+			return nil
+		}
+		return closeDialog(m)
 	case rgDlgInput:
+		if len(d.fields) > 0 {
+			return d.setField(r.idx)
+		}
 		return d.setFocus(dfInput)
 	case rgDlgItem:
 		if r.idx >= len(d.items) {
@@ -356,7 +474,25 @@ func (m *Model) renderDialog(lines []string) {
 	for _, l := range pic {
 		rows = append(rows, row{s: l})
 	}
-	if d.hasInput {
+	switch {
+	case len(d.fields) > 0:
+		// A form: "label › value", one row per field, like the login.
+		labelW := 0
+		for _, f := range d.fields {
+			labelW = max(labelW, width(f.label)+1)
+		}
+		labelW = min(labelW, max(iw/3, 2))
+		for i := range d.fields {
+			f := &d.fields[i]
+			mark, st := "  ", stPanelDim
+			if d.focus == dfInput && d.field == i {
+				mark, st = "› ", stPanel.Bold(true)
+			}
+			f.input.SetWidth(max(iw-labelW-2-1, 1))
+			label := st.Render(fit(trunc(f.label, labelW-1), labelW) + mark)
+			rows = append(rows, row{s: label + stPanel.Render(fit(f.input.View(), iw-labelW-2)), kind: rgDlgInput, idx: i})
+		}
+	case d.hasInput:
 		if d.inputLabel != "" {
 			dim(d.inputLabel)
 		}
@@ -369,7 +505,7 @@ func (m *Model) renderDialog(lines []string) {
 		if d.listTitle != "" {
 			fixed++
 		}
-		if d.err != "" || d.busy != "" {
+		if d.err != "" || d.busy != "" || d.note != "" {
 			fixed++
 		}
 		if len(d.buttons) > 0 {
@@ -396,6 +532,8 @@ func (m *Model) renderDialog(lines []string) {
 		rows = append(rows, row{s: stPanel.Foreground(cAmber).Render(fit(trunc(d.err, iw), iw))})
 	case d.busy != "":
 		dim(d.busy)
+	case d.note != "":
+		rows = append(rows, row{s: stPanel.Foreground(cGreen).Render(fit(trunc(d.note, iw), iw))})
 	}
 
 	btnRow := -1
@@ -467,6 +605,10 @@ func (d *dialog) itemRow(i, iw int) string {
 	case d.hover == i:
 		st, stD = stPanel.Background(cGray), stPanelDim.Background(cGray)
 	}
+	stL := st
+	if it.dim && !selected {
+		stL = stD
+	}
 	lead := " "
 	if d.multi {
 		lead = " [ ] "
@@ -494,5 +636,5 @@ func (d *dialog) itemRow(i, iw int) string {
 		hint = ""
 		labelW = iw - width(lead) - width(dot)
 	}
-	return st.Render(lead) + dot + st.Render(fit(trunc(it.label, labelW), labelW)) + stD.Render(hint)
+	return st.Render(lead) + dot + stL.Render(fit(trunc(it.label, labelW), labelW)) + stD.Render(hint)
 }

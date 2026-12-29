@@ -14,70 +14,8 @@ import (
 
 	_ "modernc.org/sqlite"
 
-	"termchat/internal/proto"
+	"github.com/eddyv73/termchat/internal/proto"
 )
-
-const schema = `
-CREATE TABLE IF NOT EXISTS meta (
-  k TEXT PRIMARY KEY,
-  v BLOB NOT NULL
-);
-CREATE TABLE IF NOT EXISTS users (
-  id      INTEGER PRIMARY KEY AUTOINCREMENT,
-  name    TEXT NOT NULL UNIQUE,
-  pass    TEXT NOT NULL,
-  admin   INTEGER NOT NULL DEFAULT 0,
-  pubkey  TEXT NOT NULL DEFAULT '',
-  created INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS sessions (
-  token_hash BLOB PRIMARY KEY,
-  user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  created    INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS invites (
-  code_hash  BLOB PRIMARY KEY,
-  created_by INTEGER NOT NULL REFERENCES users(id),
-  created    INTEGER NOT NULL,
-  used_by    INTEGER REFERENCES users(id),
-  used_at    INTEGER
-);
-CREATE TABLE IF NOT EXISTS convs (
-  id      INTEGER PRIMARY KEY AUTOINCREMENT,
-  kind    TEXT NOT NULL,
-  name    TEXT NOT NULL DEFAULT '',
-  dm_a    INTEGER REFERENCES users(id),
-  dm_b    INTEGER REFERENCES users(id),
-  created INTEGER NOT NULL
-);
-CREATE UNIQUE INDEX IF NOT EXISTS convs_channel_name ON convs(name) WHERE kind = 'channel';
-CREATE UNIQUE INDEX IF NOT EXISTS convs_dm_pair ON convs(dm_a, dm_b) WHERE kind = 'dm';
-CREATE TABLE IF NOT EXISTS members (
-  conv_id   INTEGER NOT NULL REFERENCES convs(id) ON DELETE CASCADE,
-  user_id   INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  read_mark INTEGER NOT NULL DEFAULT 0,
-  PRIMARY KEY (conv_id, user_id)
-) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS members_user ON members(user_id);
-CREATE TABLE IF NOT EXISTS files (
-  id       INTEGER PRIMARY KEY AUTOINCREMENT,
-  conv_id  INTEGER NOT NULL REFERENCES convs(id) ON DELETE CASCADE,
-  uploader INTEGER NOT NULL REFERENCES users(id),
-  size     INTEGER NOT NULL,
-  name     BLOB NOT NULL, -- sealed, AD "fname:<id>"
-  created  INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS messages (
-  id      INTEGER PRIMARY KEY AUTOINCREMENT,
-  conv_id INTEGER NOT NULL REFERENCES convs(id) ON DELETE CASCADE,
-  from_id INTEGER NOT NULL REFERENCES users(id),
-  body    BLOB NOT NULL, -- sealed JSON, AD "msg:<id>"
-  file_id INTEGER REFERENCES files(id),
-  at      INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS messages_conv ON messages(conv_id, id);
-CREATE INDEX IF NOT EXISTS messages_file ON messages(file_id) WHERE file_id IS NOT NULL;
-`
 
 const canaryPlain = "termchat-master-key-check"
 
@@ -99,6 +37,10 @@ func openDB(path string) (*sql.DB, error) {
 	q.Add("_pragma", "busy_timeout(5000)")
 	q.Add("_pragma", "synchronous(NORMAL)")
 	q.Add("_pragma", "secure_delete(1)")
+	// Every transaction here writes; taking the write lock at BEGIN makes
+	// concurrent writers (the server and the admin CLI) queue on
+	// busy_timeout instead of failing halfway through.
+	q.Set("_txlock", "immediate")
 	u := url.URL{Scheme: "file", Path: filepath.ToSlash(abs), RawQuery: q.Encode()}
 	db, err := sql.Open("sqlite", u.String())
 	if err != nil {
@@ -113,11 +55,13 @@ func openDB(path string) (*sql.DB, error) {
 
 func nowMillis() int64 { return time.Now().UnixMilli() }
 
-// initStore creates the schema, verifies the master key against the stored
+func (s *Server) nowMillis() int64 { return s.now().UnixMilli() }
+
+// initStore migrates the schema, verifies the master key against the stored
 // canary, ensures #general exists and removes leftovers of interrupted uploads.
 func (s *Server) initStore() error {
-	if _, err := s.db.Exec(schema); err != nil {
-		return fmt.Errorf("creando el esquema: %w", err)
+	if err := migrateDB(s.db, s.dbPath, s.nowMillis(), s.log.Printf); err != nil {
+		return err
 	}
 	var canary []byte
 	err := s.db.QueryRow(`SELECT v FROM meta WHERE k = 'canary'`).Scan(&canary)
@@ -140,6 +84,9 @@ func (s *Server) initStore() error {
 	if _, err := s.db.Exec(`INSERT INTO convs(kind, name, created)
 		SELECT 'channel', ?1, ?2 WHERE NOT EXISTS (SELECT 1 FROM convs WHERE kind = 'channel' AND name = ?1)`,
 		proto.GeneralChannel, nowMillis()); err != nil {
+		return err
+	}
+	if err := s.purgeExpiredSessions(); err != nil {
 		return err
 	}
 	return s.sweepOrphans()
@@ -175,6 +122,10 @@ func (s *Server) filePath(id int64) string {
 	return filepath.Join(s.filesDir, strconv.FormatInt(id, 10)+".bin")
 }
 
+type execer interface {
+	Exec(query string, args ...any) (sql.Result, error)
+}
+
 type querier interface {
 	Query(query string, args ...any) (*sql.Rows, error)
 }
@@ -198,19 +149,11 @@ func queryIDs(q querier, query string, args ...any) ([]int64, error) {
 
 // ---- users ----
 
+const userCols = `id, name, admin, disabled`
+
 func (s *Server) userByID(id int64) (proto.User, bool, error) {
 	var u proto.User
-	err := s.db.QueryRow(`SELECT id, name, admin FROM users WHERE id = ?`, id).Scan(&u.ID, &u.Name, &u.Admin)
-	if errors.Is(err, sql.ErrNoRows) {
-		return u, false, nil
-	}
-	return u, err == nil, err
-}
-
-func (s *Server) userByToken(token string) (proto.User, bool, error) {
-	var u proto.User
-	err := s.db.QueryRow(`SELECT u.id, u.name, u.admin FROM sessions s JOIN users u ON u.id = s.user_id
-		WHERE s.token_hash = ?`, hashToken(token)).Scan(&u.ID, &u.Name, &u.Admin)
+	err := s.db.QueryRow(`SELECT `+userCols+` FROM users WHERE id = ?`, id).Scan(&u.ID, &u.Name, &u.Admin, &u.Disabled)
 	if errors.Is(err, sql.ErrNoRows) {
 		return u, false, nil
 	}
@@ -219,11 +162,12 @@ func (s *Server) userByToken(token string) (proto.User, bool, error) {
 
 // allUsers lists every user; the caller fills in presence.
 func (s *Server) allUsers() ([]proto.User, error) {
-	return s.scanUsers(`SELECT id, name, admin FROM users ORDER BY name`)
+	return scanUsers(s.db, `SELECT `+userCols+` FROM users ORDER BY name`)
 }
 
-func (s *Server) scanUsers(query string, args ...any) ([]proto.User, error) {
-	rows, err := s.db.Query(query, args...)
+// scanUsers runs a query that selects userCols.
+func scanUsers(q querier, query string, args ...any) ([]proto.User, error) {
+	rows, err := q.Query(query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -231,7 +175,7 @@ func (s *Server) scanUsers(query string, args ...any) ([]proto.User, error) {
 	users := []proto.User{}
 	for rows.Next() {
 		var u proto.User
-		if err := rows.Scan(&u.ID, &u.Name, &u.Admin); err != nil {
+		if err := rows.Scan(&u.ID, &u.Name, &u.Admin, &u.Disabled); err != nil {
 			return nil, err
 		}
 		users = append(users, u)
@@ -256,6 +200,19 @@ func (s *Server) convByID(id int64) (convRow, bool, error) {
 	return c, err == nil, err
 }
 
+// canManage is the Roles rule of the protocol: groups are managed by their
+// own admins, channels by the server admins (and #general by nobody), DMs by
+// nobody.
+func canManage(conv convRow, groupAdmin, serverAdmin bool) bool {
+	switch conv.Kind {
+	case proto.KindGroup:
+		return groupAdmin
+	case proto.KindChannel:
+		return serverAdmin && conv.Name != proto.GeneralChannel
+	}
+	return false
+}
+
 func (s *Server) isMember(conv, user int64) (bool, error) {
 	var n int
 	err := s.db.QueryRow(`SELECT COUNT(*) FROM members WHERE conv_id = ? AND user_id = ?`, conv, user).Scan(&n)
@@ -268,15 +225,14 @@ func (s *Server) memberIDs(conv int64) ([]int64, error) {
 
 // addMember joins user to conv. The read mark starts at the newest message
 // so history from before joining does not count as unread.
-func (s *Server) addMember(q interface {
-	Exec(string, ...any) (sql.Result, error)
-}, conv, user int64) error {
-	_, err := q.Exec(`INSERT OR IGNORE INTO members(conv_id, user_id, read_mark)
-		VALUES(?1, ?2, COALESCE((SELECT MAX(id) FROM messages WHERE conv_id = ?1), 0))`, conv, user)
+func (s *Server) addMember(q execer, conv, user int64) error {
+	_, err := q.Exec(`INSERT OR IGNORE INTO members(conv_id, user_id, read_mark, joined)
+		VALUES(?1, ?2, COALESCE((SELECT MAX(id) FROM messages WHERE conv_id = ?1), 0), ?3)`, conv, user, nowMillis())
 	return err
 }
 
-// convViews returns conversations as seen by user (Joined, Unread, Peer).
+// convViews returns conversations as seen by user (Joined, Unread, Peer,
+// Admin).
 // where is a condition over the aliases c (convs) and m (the user's
 // membership, NULL when not joined); its parameters start at ?2.
 func (s *Server) convViews(user int64, where string, args ...any) ([]proto.Conversation, error) {
@@ -286,7 +242,8 @@ func (s *Server) convViews(user int64, where string, args ...any) ([]proto.Conve
 		CASE WHEN m.user_id IS NULL THEN 0 ELSE
 		  (SELECT COUNT(*) FROM messages g WHERE g.conv_id = c.id AND g.id > m.read_mark AND g.from_id <> ?1)
 		END,
-		lm.id, lm.from_id, lu.name, lm.body, lm.file_id, lm.at
+		lm.id, lm.from_id, lu.name, lm.body, lm.file_id, lm.at,
+		COALESCE(m.admin, 0), COALESCE((SELECT admin FROM users WHERE id = ?1), 0)
 		FROM convs c LEFT JOIN members m ON m.conv_id = c.id AND m.user_id = ?1
 		LEFT JOIN messages lm ON m.user_id IS NOT NULL
 		  AND lm.id = (SELECT MAX(id) FROM messages WHERE conv_id = c.id)
@@ -304,10 +261,13 @@ func (s *Server) convViews(user int64, where string, args ...any) ([]proto.Conve
 		var lastID, lastFrom, lastFile, lastAt sql.NullInt64
 		var lastName sql.NullString
 		var lastBody []byte
+		var groupAdmin, serverAdmin bool
 		if err := rows.Scan(&c.ID, &c.Kind, &c.Name, &a, &b, &c.Members, &c.Joined, &c.Unread,
-			&lastID, &lastFrom, &lastName, &lastBody, &lastFile, &lastAt); err != nil {
+			&lastID, &lastFrom, &lastName, &lastBody, &lastFile, &lastAt,
+			&groupAdmin, &serverAdmin); err != nil {
 			return nil, err
 		}
+		c.Admin = canManage(convRow{ID: c.ID, Kind: c.Kind, Name: c.Name}, groupAdmin, serverAdmin)
 		// The join only matches for members, so Last never leaks to others.
 		if lastID.Valid && c.Joined {
 			last := proto.Message{ID: lastID.Int64, Conv: c.ID, From: lastFrom.Int64, FromName: lastName.String, At: lastAt.Int64}

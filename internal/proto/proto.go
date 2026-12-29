@@ -17,6 +17,11 @@
 //	GET  /api/files/<fileID>
 //	     Authorization: Bearer <token>; only members of the file's
 //	     conversation. Response: raw bytes, Content-Disposition set.
+//	POST /api/password   PasswordReq -> AuthResp
+//	     Authorization: Bearer <token>. Changes the password, revokes every
+//	     other session of the user and returns a fresh token for this one.
+//	POST /api/logout
+//	     Authorization: Bearer <token>. Revokes that token. 204.
 //	GET  /ws
 //	     Authorization: Bearer <token>; upgrades to WebSocket.
 //
@@ -24,9 +29,31 @@
 // first. A client request may carry Ref; the server's direct reply
 // (the matching event, EvOK, or EvError) echoes that Ref. Broadcasts
 // caused by other users carry no Ref.
+//
+// # Sessions
+//
+// A session is one token. It expires after SessionIdleDays without use and
+// can be revoked (logout, password change, CmdRevoke, disabling the user). A
+// revoked or expired token gets 401 ErrAuth on HTTP and its WebSocket is
+// closed by the server.
+//
+// # Roles
+//
+// Server admins (User.Admin) manage accounts: invites, CmdSetAdmin,
+// CmdSetDisabled, CmdResetPassword. The server always keeps at least one
+// enabled admin.
+//
+// Group admins manage one group: CmdRename, CmdKick, CmdSetGroupAdmin. The
+// creator of a group is its first admin; when the last group admin leaves,
+// the longest-standing member becomes admin. In channels (KindChannel) the
+// server admins act as group admins; GeneralChannel cannot be renamed and
+// nobody can be kicked from it. DMs have no admins.
 package proto
 
 import "encoding/json"
+
+// SessionIdleDays is how long an unused session stays valid.
+const SessionIdleDays = 30
 
 // Envelope is one WebSocket frame.
 type Envelope struct {
@@ -69,6 +96,8 @@ type User struct {
 	Name   string `json:"name"`
 	Admin  bool   `json:"admin,omitempty"`
 	Online bool   `json:"online,omitempty"`
+	// Disabled accounts cannot log in and have no sessions.
+	Disabled bool `json:"disabled,omitempty"`
 }
 
 type Conversation struct {
@@ -84,6 +113,9 @@ type Conversation struct {
 	// the conversation is empty. Clients keep it current from EvMessage; the
 	// server re-sends EvConv when the newest message is deleted.
 	Last *Message `json:"last,omitempty"`
+	// Admin says whether the receiving user may manage this conversation
+	// (see Roles in the package comment).
+	Admin bool `json:"admin,omitempty"`
 }
 
 type File struct {
@@ -119,6 +151,14 @@ type LoginReq struct {
 type AuthResp struct {
 	Token string `json:"token"`
 	User  User   `json:"user"`
+	// MustChangePassword is set after an admin reset: the client must send
+	// the user to the change-password dialog before anything else.
+	MustChangePassword bool `json:"must_change_password,omitempty"`
+}
+
+type PasswordReq struct {
+	Old string `json:"old"`
+	New string `json:"new"` // min 8 chars, different from Old
 }
 
 // ---- Client -> server ----
@@ -137,6 +177,20 @@ const (
 	CmdRead     = "read"     // ReadData      -> (no reply) sets the read mark
 	CmdDelete   = "delete"   // MsgRef        -> EvDeleted to all members (author or admin)
 	CmdMkInvite = "mkinvite" // (no payload)  -> EvInviteCode (admin only)
+
+	// Sessions (any user, own sessions only).
+	CmdSessions = "sessions" // (no payload)  -> EvSessions
+	CmdRevoke   = "revoke"   // RevokeData    -> EvSessions (the updated list)
+
+	// Server administration (server admins only).
+	CmdSetAdmin      = "set_admin"      // SetFlagData -> EvOK; EvUser to everyone
+	CmdSetDisabled   = "set_disabled"   // SetFlagData -> EvOK; EvUser to everyone; revokes the user's sessions
+	CmdResetPassword = "reset_password" // UserRef     -> EvTempPassword; revokes the user's sessions
+
+	// Group administration (group admins, see Roles).
+	CmdRename        = "rename"          // RenameData       -> EvConv to every member
+	CmdKick          = "kick"            // InviteData       -> EvOK; EvConvGone to the removed user, EvConv to the rest
+	CmdSetGroupAdmin = "set_group_admin" // GroupAdminData   -> EvMembers to the sender; EvConv to the affected user
 )
 
 type SendData struct {
@@ -173,6 +227,28 @@ type InviteData struct {
 	User int64 `json:"user"`
 }
 
+type RevokeData struct {
+	Session int64 `json:"session"` // a Session.ID of the sender; 0 = every session except the current one
+}
+
+// SetFlagData turns a per-user flag on or off (CmdSetAdmin, CmdSetDisabled).
+// Admins cannot change their own flags.
+type SetFlagData struct {
+	User int64 `json:"user"`
+	On   bool  `json:"on"`
+}
+
+type RenameData struct {
+	Conv int64  `json:"conv"`
+	Name string `json:"name"` // same rules as CreateData.Name
+}
+
+type GroupAdminData struct {
+	Conv int64 `json:"conv"`
+	User int64 `json:"user"` // a member of the group
+	On   bool  `json:"on"`   // a group always keeps at least one admin
+}
+
 type ReadData struct {
 	Conv int64 `json:"conv"`
 	Msg  int64 `json:"msg"` // everything up to and including this ID is read
@@ -181,20 +257,22 @@ type ReadData struct {
 // ---- Server -> client ----
 
 const (
-	EvReady      = "ready"       // ReadyData; first frame after connecting
-	EvOK         = "ok"          // (no payload) success with nothing else to say
-	EvError      = "error"       // ErrorData
-	EvMessage    = "message"     // Message
-	EvHistory    = "history"     // HistoryData
-	EvChannels   = "channels"    // ChannelsData
-	EvConv       = "conv"        // Conversation: added or updated for this user
-	EvConvGone   = "conv_gone"   // ConvRef: user is no longer a member
-	EvMembers    = "members"     // MembersData
-	EvPresence   = "presence"    // PresenceData
-	EvUser       = "user"        // User: someone new registered
-	EvTyping     = "typing"      // TypingData
-	EvDeleted    = "deleted"     // DeletedData
-	EvInviteCode = "invite_code" // InviteCodeData
+	EvReady        = "ready"         // ReadyData; first frame after connecting
+	EvOK           = "ok"            // (no payload) success with nothing else to say
+	EvError        = "error"         // ErrorData
+	EvMessage      = "message"       // Message
+	EvHistory      = "history"       // HistoryData
+	EvChannels     = "channels"      // ChannelsData
+	EvConv         = "conv"          // Conversation: added or updated for this user
+	EvConvGone     = "conv_gone"     // ConvRef: user is no longer a member
+	EvMembers      = "members"       // MembersData
+	EvPresence     = "presence"      // PresenceData
+	EvUser         = "user"          // User: someone registered or their flags changed
+	EvTyping       = "typing"        // TypingData
+	EvDeleted      = "deleted"       // DeletedData
+	EvInviteCode   = "invite_code"   // InviteCodeData
+	EvSessions     = "sessions"      // SessionsData
+	EvTempPassword = "temp_password" // TempPasswordData
 )
 
 type ReadyData struct {
@@ -215,6 +293,8 @@ const (
 	ErrInvite     = "invite"   // registration needs a valid invite code
 	ErrTooLarge   = "too_large"
 	ErrInternal   = "internal"
+	ErrRateLimit  = "rate_limit" // too many attempts; HTTP 429
+	ErrDisabled   = "disabled"   // the account is disabled
 )
 
 type ErrorData struct {
@@ -235,6 +315,8 @@ type ChannelsData struct {
 type MembersData struct {
 	Conv  int64  `json:"conv"`
 	Users []User `json:"users"`
+	// Admins lists the user IDs that may manage the conversation.
+	Admins []int64 `json:"admins,omitempty"`
 }
 
 type PresenceData struct {
@@ -254,4 +336,25 @@ type DeletedData struct {
 
 type InviteCodeData struct {
 	Code string `json:"code"` // single use
+}
+
+// Session describes one open session of the user.
+type Session struct {
+	ID       int64  `json:"id"`
+	Created  int64  `json:"created"`        // unix milliseconds
+	LastSeen int64  `json:"last_seen"`      // unix milliseconds
+	Addr     string `json:"addr,omitempty"` // IP it was last used from
+	Current  bool   `json:"current,omitempty"`
+}
+
+type SessionsData struct {
+	Sessions []Session `json:"sessions"` // newest first
+}
+
+// TempPasswordData carries a one-time password generated by CmdResetPassword.
+// The admin hands it to the user out of band; logging in with it sets
+// AuthResp.MustChangePassword.
+type TempPasswordData struct {
+	User     int64  `json:"user"`
+	Password string `json:"password"`
 }

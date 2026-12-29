@@ -5,7 +5,7 @@ import (
 	"errors"
 	"net/http"
 
-	"termchat/internal/proto"
+	"github.com/eddyv73/termchat/internal/proto"
 )
 
 // apiErr is an error that is safe to show to the client.
@@ -24,6 +24,14 @@ func errNotFound(msg string) *apiErr   { return &apiErr{Code: proto.ErrNotFound,
 func errConflict(msg string) *apiErr   { return &apiErr{Code: proto.ErrConflict, Msg: msg} }
 func errInvite(msg string) *apiErr     { return &apiErr{Code: proto.ErrInvite, Msg: msg} }
 func errTooLarge(msg string) *apiErr   { return &apiErr{Code: proto.ErrTooLarge, Msg: msg} }
+
+func errDisabled() *apiErr {
+	return &apiErr{Code: proto.ErrDisabled, Msg: "La cuenta está deshabilitada. Habla con un administrador."}
+}
+
+func errRateLimit() *apiErr {
+	return &apiErr{Code: proto.ErrRateLimit, Msg: "Demasiados intentos. Espera un minuto."}
+}
 
 var errInternal = &apiErr{Code: proto.ErrInternal, Msg: "Error interno del servidor."}
 
@@ -47,7 +55,7 @@ func (e *apiErr) httpStatus() int {
 		return http.StatusBadRequest
 	case proto.ErrAuth:
 		return http.StatusUnauthorized
-	case proto.ErrForbidden, proto.ErrInvite:
+	case proto.ErrForbidden, proto.ErrInvite, proto.ErrDisabled:
 		return http.StatusForbidden
 	case proto.ErrNotFound:
 		return http.StatusNotFound
@@ -55,6 +63,8 @@ func (e *apiErr) httpStatus() int {
 		return http.StatusConflict
 	case proto.ErrTooLarge:
 		return http.StatusRequestEntityTooLarge
+	case proto.ErrRateLimit:
+		return http.StatusTooManyRequests
 	}
 	return http.StatusInternalServerError
 }

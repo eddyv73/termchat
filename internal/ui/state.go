@@ -7,8 +7,8 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"termchat/internal/client"
-	"termchat/internal/proto"
+	"github.com/eddyv73/termchat/internal/client"
+	"github.com/eddyv73/termchat/internal/proto"
 )
 
 // convName is the bare display name of a conversation.
@@ -151,23 +151,32 @@ func (m *Model) onEvent(ev client.Event) tea.Cmd {
 			c.loading = false
 		}
 	case client.EvAuthFailed:
-		return m.toLogin("La sesión ya no es válida. Vuelve a entrar.")
+		// Expired, closed from another device, or the account was disabled.
+		return m.toLogin("La sesión ya no es válida: caducó, se cerró desde otro dispositivo o la cuenta fue desactivada. Vuelve a entrar.")
 	}
 
 	switch d := ev.Data.(type) {
 	case proto.ReadyData:
 		m.onReady(d)
+		// Replies to what was pending are lost with the old connection.
+		for dlg := m.dialog; dlg != nil; dlg = dlg.parent {
+			if dlg.ref != "" {
+				dlg.ref, dlg.busy = "", ""
+			}
+		}
+		m.refreshUsers()
 	case proto.ErrorData:
 		if c := m.convs[req.conv]; c != nil && (req.kind == "history" || req.kind == "mark") {
 			c.loading = false
 		}
-		text := clean(d.Message, false)
-		if text == "" {
-			text = "El servidor rechazó la operación (" + d.Code + ")."
-		}
-		if m.dialog != nil && m.dialog.ref != "" && m.dialog.ref == ev.Ref {
-			m.dialog.err = text
-			m.dialog.busy = ""
+		// Shown where the action happened: in the dialog that asked, or in
+		// the status line.
+		text := errorDataText(d)
+		if dlg := m.dialog.byRef(ev.Ref); dlg != nil {
+			dlg.ref, dlg.busy, dlg.note, dlg.err = "", "", "", text
+			if dlg != m.dialog && m.dialog.kind != dlgConfirm {
+				m.warn(text)
+			}
 		} else {
 			m.warn(text)
 		}
@@ -184,28 +193,36 @@ func (m *Model) onEvent(ev client.Event) tea.Cmd {
 			m.dropConv(d.ID)
 			break
 		}
-		_, known := m.convs[d.ID]
+		var before proto.Conversation
+		old, known := m.convs[d.ID]
+		if known {
+			before = old.Conversation
+		}
 		c := m.addConv(d)
 		if hasReq && req.kind == "open" {
-			if m.dialog != nil && m.dialog.ref == ev.Ref {
+			if m.dialog.byRef(ev.Ref) != nil {
 				m.dialog = nil
 			}
 			return m.openConv(c.ID)
 		}
-		if !known && !hasReq {
-			if c.Kind == proto.KindDM {
-				m.say("Nueva conversación directa con " + m.convName(c))
-			} else {
-				m.say("Te agregaron al grupo " + m.convLabel(c))
-			}
-		}
+		m.onConvChanged(c, before, known, ev.Ref, hasReq, hasReq && req.kind == "rename")
 	case proto.ConvRef:
 		if ev.Type == proto.EvConvGone {
+			// Not the answer to our own "salir": someone removed us.
+			if c := m.convs[d.Conv]; c != nil && !(hasReq && req.kind == "leave") {
+				m.warn("Te quitaron de " + m.convLabel(c))
+			}
 			m.dropConv(d.Conv)
 		}
 	case proto.MembersData:
-		if m.dialog != nil && m.dialog.kind == dlgMembers && m.dialog.conv == d.Conv {
-			m.dialog.fillMembers(m, d.Users)
+		if dlg := m.dialog.find(dlgMembers); dlg != nil && dlg.conv == d.Conv {
+			dlg.fillMembers(m, d.Users, d.Admins)
+			if dlg.ref != "" && dlg.ref == ev.Ref {
+				dlg.ref, dlg.busy, dlg.err, dlg.note = "", "", "", req.note
+				if req.note != "" {
+					m.say(req.note)
+				}
+			}
 		}
 		if c := m.convs[d.Conv]; c != nil {
 			c.Members = len(d.Users)
@@ -218,11 +235,27 @@ func (m *Model) onEvent(ev client.Event) tea.Cmd {
 		if m.dialog != nil {
 			m.dialog.setPresence(d.User, d.Online)
 		}
+		m.refreshUsers()
 	case proto.User:
-		if old, ok := m.users[d.ID]; ok && !d.Online {
+		old, known := m.users[d.ID]
+		if known && !d.Online {
 			d.Online = old.Online
 		}
 		m.users[d.ID] = d
+		if d.ID == m.me.ID {
+			was := m.me.Admin
+			m.me.Name, m.me.Admin, m.me.Disabled = d.Name, d.Admin, d.Disabled
+			switch {
+			case d.Admin && !was:
+				m.say("Ahora eres administrador del servidor.")
+			case !d.Admin && was:
+				m.say("Ya no eres administrador del servidor.")
+			}
+		}
+		m.refreshUsers()
+		if dlg := m.dialog.find(dlgMembers); dlg != nil {
+			dlg.relistMembers(m)
+		}
 	case proto.TypingData:
 		if c := m.convs[d.Conv]; c != nil && d.User != m.me.ID {
 			c.typing[d.User] = m.now()
@@ -230,18 +263,73 @@ func (m *Model) onEvent(ev client.Event) tea.Cmd {
 	case proto.DeletedData:
 		m.onDeleted(d)
 	case proto.InviteCodeData:
-		m.dialog = inviteCodeDialog(d.Code)
+		dlg := inviteCodeDialog(d.Code)
+		dlg.parent = m.dialog.find(dlgUsers) // asked from the users panel: go back to it
+		m.dialog = dlg
+	case proto.SessionsData:
+		m.onSessions(d, ev.Ref, req)
+	case proto.TempPasswordData:
+		m.onTempPassword(d, ev.Ref)
 	}
 
 	if ev.Type == proto.EvOK && hasReq {
-		if m.dialog != nil && m.dialog.ref == ev.Ref {
-			m.dialog = nil
+		if dlg := m.dialog.byRef(ev.Ref); dlg != nil {
+			if req.keep {
+				dlg.ref, dlg.busy, dlg.err, dlg.note = "", "", "", req.note
+			} else {
+				m.dialog = nil
+			}
 		}
 		if req.note != "" {
 			m.say(req.note)
 		}
+		if req.kind == "kick" && m.backend != nil {
+			// The list in the members panel lost someone.
+			if dlg := m.dialog.find(dlgMembers); dlg != nil && dlg.conv == req.conv {
+				m.backend.Members(req.conv)
+			}
+		}
 	}
 	return nil
+}
+
+// onConvChanged reacts to an EvConv for a chat that is not being opened: it
+// announces new chats and renames, and keeps an open members panel current.
+func (m *Model) onConvChanged(c *conv, before proto.Conversation, known bool, ref string, ours, renamed bool) {
+	switch {
+	case renamed:
+		if dlg := m.dialog.byRef(ref); dlg != nil && dlg.kind == dlgRename {
+			if m.dialog == dlg {
+				m.dialog = dlg.parent
+				m.dialog.focusCmd()
+			} else {
+				dlg.ref, dlg.busy = "", ""
+			}
+		}
+		m.say("El grupo ahora se llama " + m.convLabel(c))
+	case !known && !ours:
+		if c.Kind == proto.KindDM {
+			m.say("Nueva conversación directa con " + m.convName(c))
+		} else {
+			m.say("Te agregaron al grupo " + m.convLabel(c))
+		}
+	case known && isGroup(c) && before.Name != c.Name:
+		m.say("El grupo " + clean(before.Name, false) + " ahora se llama " + m.convLabel(c))
+	case known && isGroup(c) && before.Admin != c.Admin:
+		if c.Admin {
+			m.say("Ahora administras " + m.convLabel(c))
+		} else {
+			m.say("Ya no administras " + m.convLabel(c))
+		}
+	}
+	dlg := m.dialog.find(dlgMembers)
+	if dlg == nil || dlg.conv != c.ID {
+		return
+	}
+	dlg.membersChrome(m, c)
+	if known && isGroup(c) && (before.Members != c.Members || before.Admin != c.Admin) && m.backend != nil {
+		m.backend.Members(c.ID) // who is in, or who administers, changed
+	}
 }
 
 // onReady (re)synchronizes everything from the server's snapshot. It runs
@@ -393,6 +481,9 @@ func (m *Model) onMessage(msg proto.Message) {
 	if !mine && !(c.ID == m.current && c.scroll == 0 && c.loaded) {
 		c.Unread++
 	}
+	if !mine {
+		m.ring(c)
+	}
 }
 
 func (m *Model) onDeleted(d proto.DeletedData) {
@@ -431,8 +522,11 @@ func (m *Model) dropConv(id int64) {
 		return
 	}
 	delete(m.convs, id)
-	if m.dialog != nil && m.dialog.conv == id {
-		m.dialog = nil
+	for d := m.dialog; d != nil; d = d.parent {
+		if d.conv == id {
+			m.dialog = nil
+			break
+		}
 	}
 	if m.sideSel == id {
 		m.sideSel = 0

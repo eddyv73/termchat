@@ -5,20 +5,26 @@ import (
 	"context"
 	"time"
 
-	"termchat/internal/client"
-	"termchat/internal/proto"
+	"github.com/eddyv73/termchat/internal/client"
+	"github.com/eddyv73/termchat/internal/proto"
 )
 
 // Backend is what the interface needs from the connection layer. The real
 // implementation wraps *client.Client; tests use a fake.
 type Backend interface {
 	Server() string
+	// Login reports AuthResp.MustChangePassword after an admin reset.
 	Login(username, password string) (proto.AuthResp, error)
 	Register(username, password, invite string) (proto.AuthResp, error)
 	Trust(fingerprint string) error
 	Start(handler func(client.Event))
 	Close()
+	// Logout forgets the session locally and revokes it on the server. It
+	// may block on the network: call it from a command.
 	Logout() error
+	// ChangePassword blocks; on success the backend already uses the fresh
+	// token the server returned.
+	ChangePassword(old, new string) (proto.AuthResp, error)
 
 	Send(conv int64, text string) (string, error)
 	History(conv, before int64, limit int) (string, error)
@@ -31,6 +37,15 @@ type Backend interface {
 	Read(conv, msg int64) (string, error)
 	Delete(msg int64) (string, error)
 	MkInvite() (string, error)
+
+	Sessions() (string, error)
+	Revoke(session int64) (string, error)
+	SetAdmin(user int64, on bool) (string, error)
+	SetDisabled(user int64, on bool) (string, error)
+	ResetPassword(user int64) (string, error)
+	Rename(conv int64, name string) (string, error)
+	Kick(conv, user int64) (string, error)
+	SetGroupAdmin(conv, user int64, on bool) (string, error)
 
 	Upload(conv int64, path string) (proto.Message, error)
 	Download(fileID int64) (string, error)
@@ -48,6 +63,7 @@ func NewClientBackend(c *client.Client) Backend { return clientBackend{c} }
 
 const (
 	authTimeout     = 20 * time.Second
+	logoutTimeout   = 5 * time.Second
 	transferTimeout = 15 * time.Minute
 )
 
@@ -61,6 +77,18 @@ func (b clientBackend) Register(username, password, invite string) (proto.AuthRe
 	ctx, cancel := context.WithTimeout(context.Background(), authTimeout)
 	defer cancel()
 	return b.Client.Register(ctx, username, password, invite)
+}
+
+func (b clientBackend) Logout() error {
+	ctx, cancel := context.WithTimeout(context.Background(), logoutTimeout)
+	defer cancel()
+	return b.Client.Logout(ctx)
+}
+
+func (b clientBackend) ChangePassword(old, new string) (proto.AuthResp, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), authTimeout)
+	defer cancel()
+	return b.Client.ChangePassword(ctx, old, new)
 }
 
 func (b clientBackend) Upload(conv int64, path string) (proto.Message, error) {

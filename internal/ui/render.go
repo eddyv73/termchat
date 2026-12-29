@@ -9,7 +9,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 
-	"termchat/internal/proto"
+	"github.com/eddyv73/termchat/internal/proto"
 )
 
 // geom is where each part of the main screen goes for the current size.
@@ -67,7 +67,11 @@ func (m *Model) View() tea.View {
 	if m.menu != nil || m.dialog != nil {
 		v.MouseMode = tea.MouseModeAllMotion
 	}
+	v.ReportFocus = true // to know whether the user is looking (see ring)
 	v.WindowTitle = "termchat"
+	if n := m.unreadTotal(); n > 0 && m.screen == screenMain {
+		v.WindowTitle = fmt.Sprintf("(%d) termchat", n)
+	}
 	return v
 }
 
@@ -378,7 +382,12 @@ func (m *Model) chatRow(c *conv, w int) (string, string) {
 		prevW -= width(badge) + 3
 	}
 	mark := m.convMark(c)
-	name := fit(trunc(m.convName(c), nameW), nameW)
+	gone := c.Kind == proto.KindDM && m.users[c.Peer].Disabled
+	title := m.convName(c)
+	if gone {
+		title += " (desactivada)"
+	}
+	name := fit(trunc(title, nameW), nameW)
 	prev := fit(trunc(m.preview(c), prevW), prevW)
 
 	hi, selected := stCurrent, m.focus == focusSidebar && m.sideSel == c.ID
@@ -403,6 +412,8 @@ func (m *Model) chatRow(c *conv, w int) (string, string) {
 	switch {
 	case isGroup(c):
 		mark, stName = stGroup.Render(mark), stGroup
+	case gone:
+		mark, stName = stDim.Render(mark), stDim
 	case m.users[c.Peer].Online:
 		mark = stOnline.Render(mark)
 	default:
@@ -492,7 +503,10 @@ func (m *Model) renderPane(g geom) []string {
 
 func (m *Model) convInfo(c *conv) string {
 	if c.Kind == proto.KindDM {
-		if m.users[c.Peer].Online {
+		switch u := m.users[c.Peer]; {
+		case u.Disabled:
+			return "cuenta desactivada"
+		case u.Online:
 			return "en línea"
 		}
 		return "desconectado"
