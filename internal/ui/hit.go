@@ -16,11 +16,14 @@ const (
 	rgSideToggle
 	rgHeader
 	rgFilesBtn
+	rgSearchBtn
 	rgMsgArea
 	rgMsg
 	rgFileRow
+	rgQuote // the quoted message inside an answer
 	rgInput
 	rgAttachBtn
+	rgComposeCancel // [x] of the "respondiendo / editando" bar
 	rgLoginField
 	rgLoginSubmit
 	rgLoginToggle
@@ -144,6 +147,15 @@ func (m *Model) leftClick(r region) tea.Cmd {
 		return m.showMembers(m.current)
 	case rgFilesBtn:
 		m.showFiles(m.current)
+	case rgSearchBtn:
+		return m.showSearch(m.current)
+	case rgComposeCancel:
+		return m.cancelCompose()
+	case rgQuote:
+		if c := m.cur(); c != nil && r.idx < len(c.msgs) {
+			c.sel = r.idx
+			return m.jumpToQuoted(c.msgs[r.idx])
+		}
 	case rgAttachBtn:
 		return m.showAttach()
 	case rgInput:
@@ -167,7 +179,7 @@ func (m *Model) leftClick(r region) tea.Cmd {
 
 func (m *Model) rightClick(r region, x, y int) tea.Cmd {
 	switch r.kind {
-	case rgMsg, rgFileRow:
+	case rgMsg, rgFileRow, rgQuote:
 		if c := m.cur(); c != nil && r.idx < len(c.msgs) {
 			cmd := m.setFocus(focusMessages)
 			c.sel = r.idx
@@ -210,7 +222,7 @@ func (m *Model) onWheel(msg tea.MouseWheelMsg) tea.Cmd {
 	switch r.kind {
 	case rgSidebar, rgSideConv, rgSideNew:
 		m.scrollSide(delta) // one chat (or header) per notch
-	case rgMsgArea, rgMsg, rgFileRow:
+	case rgMsgArea, rgMsg, rgFileRow, rgQuote:
 		m.scrollMsgs(-delta * 3)
 	}
 	return nil

@@ -197,8 +197,12 @@ func (f *fakeServer) upload(w http.ResponseWriter, r *http.Request) {
 	f.files[id] = body
 	f.names[id] = r.URL.Query().Get("name")
 	f.mu.Unlock()
-	json.NewEncoder(w).Encode(proto.Message{ID: id, Conv: conv, From: 1, FromName: "eddy",
-		File: &proto.File{ID: id, Name: f.names[id], Size: int64(len(body))}})
+	msg := proto.Message{ID: id, Conv: conv, From: 1, FromName: "eddy",
+		File: &proto.File{ID: id, Name: f.names[id], Size: int64(len(body))}}
+	if to, _ := strconv.ParseInt(r.URL.Query().Get("reply_to"), 10, 64); to != 0 {
+		msg.Reply = &proto.Reply{ID: to, From: 2, FromName: "ana", Text: "hola"}
+	}
+	json.NewEncoder(w).Encode(msg)
 }
 
 func (f *fakeServer) download(w http.ResponseWriter, r *http.Request) {
@@ -258,7 +262,35 @@ func (f *fakeServer) ws(w http.ResponseWriter, r *http.Request) {
 			f.nextID++
 			id := f.nextID
 			f.mu.Unlock()
-			write(proto.EvMessage, env.Ref, proto.Message{ID: id, Conv: d.Conv, From: 1, FromName: "eddy", Text: d.Text, At: 1})
+			msg := proto.Message{ID: id, Conv: d.Conv, From: 1, FromName: "eddy", Text: d.Text, At: 1}
+			if d.ReplyTo != 0 {
+				msg.Reply = &proto.Reply{ID: d.ReplyTo, From: 2, FromName: "ana", Text: "hola"}
+			}
+			write(proto.EvMessage, env.Ref, msg)
+		case proto.CmdEdit:
+			f.note(env)
+			var d proto.EditData
+			env.Unpack(&d)
+			write(proto.EvEdited, env.Ref, proto.Message{ID: d.Msg, Conv: 1, From: 1, FromName: "eddy", Text: d.Text, At: 1, Edited: 2})
+		case proto.CmdSearch:
+			f.note(env)
+			var d proto.SearchReq
+			env.Unpack(&d)
+			write(proto.EvSearch, env.Ref, proto.SearchData{Query: d.Query, Conv: d.Conv, More: true, Next: 3,
+				Messages: []proto.Message{{ID: 5, Conv: 1, From: 2, FromName: "ana", Text: "hola"}}})
+		case proto.CmdMute:
+			f.note(env)
+			var d proto.MuteData
+			env.Unpack(&d)
+			write(proto.EvConv, env.Ref, proto.Conversation{ID: d.Conv, Kind: proto.KindChannel, Name: "general", Members: 2, Joined: true,
+				Muted: d.On, Reads: []proto.ReadMark{{User: 2, Msg: 5}}})
+		case proto.CmdRead:
+			f.note(env)
+			var d proto.ReadData
+			env.Unpack(&d)
+			// The real server tells the other members; here it is echoed so the
+			// decoding of EvRead is exercised.
+			write(proto.EvRead, "", proto.ReadEvent{Conv: d.Conv, User: 2, Msg: d.Msg})
 		case proto.CmdHistory:
 			var d proto.HistoryReq
 			env.Unpack(&d)
@@ -621,7 +653,7 @@ func TestMustChangeAndChangePassword(t *testing.T) {
 			t.Fatal("la conexión no volvió tras cambiar la contraseña")
 		}
 	}
-	if _, err := c.Send(1, "sigo aquí"); err != nil {
+	if _, err := c.Send(1, "sigo aquí", 0); err != nil {
 		t.Fatal(err)
 	}
 	if m := next(t, ch, proto.EvMessage).Data.(proto.Message); m.Text != "sigo aquí" {
@@ -782,7 +814,7 @@ func TestRegisterGeneratesKey(t *testing.T) {
 func TestConnectSendReceiveReconnect(t *testing.T) {
 	f := newFakeServer(t, nil, nil)
 	c := trusted(t, f)
-	if _, err := c.Send(1, "x"); !errors.Is(err, ErrNotConnected) {
+	if _, err := c.Send(1, "x", 0); !errors.Is(err, ErrNotConnected) {
 		t.Fatalf("sin conexión debía fallar: %v", err)
 	}
 	if _, err := c.Login(ctxT(t), "eddy", "secreto123"); err != nil {
@@ -799,7 +831,7 @@ func TestConnectSendReceiveReconnect(t *testing.T) {
 		t.Fatalf("MaxFileBytes = %d", c.MaxFileBytes())
 	}
 
-	ref, err := c.Send(1, "hola mundo")
+	ref, err := c.Send(1, "hola mundo", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -840,7 +872,7 @@ func TestConnectSendReceiveReconnect(t *testing.T) {
 	if ready.Convs[0].Members != 2 {
 		t.Fatalf("se esperaba el ready de la segunda conexión: %+v", ready.Convs[0])
 	}
-	if _, err := c.Send(1, "de vuelta"); err != nil {
+	if _, err := c.Send(1, "de vuelta", 0); err != nil {
 		t.Fatal(err)
 	}
 	if m := next(t, ch, proto.EvMessage).Data.(proto.Message); m.Text != "de vuelta" {
@@ -849,8 +881,128 @@ func TestConnectSendReceiveReconnect(t *testing.T) {
 
 	c.Close()
 	c.Wait()
-	if _, err := c.Send(1, "x"); !errors.Is(err, ErrNotConnected) {
+	if _, err := c.Send(1, "x", 0); !errors.Is(err, ErrNotConnected) {
 		t.Fatalf("tras Close debía fallar: %v", err)
+	}
+}
+
+// Replies, edits, search, mute and read marks: the commands carry the right
+// payload and their events are decoded into the typed values.
+func TestReplyEditSearchMuteRead(t *testing.T) {
+	f := newFakeServer(t, nil, nil)
+	c := trusted(t, f)
+	if _, err := c.Login(ctxT(t), "eddy", "secreto123"); err != nil {
+		t.Fatal(err)
+	}
+	ch := make(chan Event, 64)
+	c.Start(func(ev Event) { ch <- ev })
+	defer func() { c.Close(); c.Wait() }()
+	next(t, ch, proto.EvReady)
+
+	ref, err := c.Send(1, "línea uno\nlínea dos", 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev := next(t, ch, proto.EvMessage)
+	msg := ev.Data.(proto.Message)
+	if ev.Ref != ref || msg.Text != "línea uno\nlínea dos" || msg.Reply == nil || msg.Reply.ID != 5 || msg.Reply.FromName != "ana" {
+		t.Fatalf("respuesta inesperada: %+v (reply %+v)", msg, msg.Reply)
+	}
+	c.Send(1, "sin cita", 0)
+	if m := next(t, ch, proto.EvMessage).Data.(proto.Message); m.Reply != nil {
+		t.Fatalf("un mensaje normal no lleva cita: %+v", m.Reply)
+	}
+
+	ref, err = c.Edit(msg.ID, "corregido")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev = next(t, ch, proto.EvEdited)
+	if ed, ok := ev.Data.(proto.Message); !ok || ev.Ref != ref || ed.ID != msg.ID || ed.Text != "corregido" || ed.Edited == 0 {
+		t.Fatalf("edición inesperada: %+v", ev)
+	}
+
+	ref, err = c.Search("hol", 1, 9, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev = next(t, ch, proto.EvSearch)
+	if sd, ok := ev.Data.(proto.SearchData); !ok || ev.Ref != ref || sd.Query != "hol" || sd.Conv != 1 || !sd.More || sd.Next != 3 || len(sd.Messages) != 1 {
+		t.Fatalf("búsqueda inesperada: %+v", ev)
+	}
+
+	ref, err = c.Mute(1, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev = next(t, ch, proto.EvConv)
+	if cv, ok := ev.Data.(proto.Conversation); !ok || ev.Ref != ref || !cv.Muted || len(cv.Reads) != 1 || cv.Reads[0] != (proto.ReadMark{User: 2, Msg: 5}) {
+		t.Fatalf("conv tras silenciar: %+v", ev)
+	}
+	c.Mute(1, false)
+	if cv := next(t, ch, proto.EvConv).Data.(proto.Conversation); cv.Muted {
+		t.Fatalf("conv tras quitar el silencio: %+v", cv)
+	}
+
+	if _, err := c.Read(1, 7); err != nil {
+		t.Fatal(err)
+	}
+	if rd, ok := next(t, ch, proto.EvRead).Data.(proto.ReadEvent); !ok || rd != (proto.ReadEvent{Conv: 1, User: 2, Msg: 7}) {
+		t.Fatalf("read inesperado: %+v", rd)
+	}
+
+	want := []string{
+		`edit {"msg":` + strconv.FormatInt(msg.ID, 10) + `,"text":"corregido"}`,
+		`search {"query":"hol","conv":1,"before":9,"limit":20}`,
+		`mute {"conv":1,"on":true}`,
+		`mute {"conv":1,"on":false}`,
+		`read {"conv":1,"msg":7}`,
+	}
+	got := f.noted()
+	if len(got) != len(want) {
+		t.Fatalf("comandos: %q", got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("comando %d: %q, se esperaba %q", i, got[i], want[i])
+		}
+	}
+
+	// A file can answer a message too: reply_to travels in the query.
+	path := filepath.Join(t.TempDir(), "foto.png")
+	os.WriteFile(path, []byte("png"), 0o644)
+	up, err := c.UploadFile(ctxT(t), 1, path, 5)
+	if err != nil || up.Reply == nil || up.Reply.ID != 5 {
+		t.Fatalf("subida con cita: %+v %v", up, err)
+	}
+	if up, err = c.UploadFile(ctxT(t), 1, path, 0); err != nil || up.Reply != nil {
+		t.Fatalf("subida sin cita: %+v %v", up, err)
+	}
+}
+
+func TestSettings(t *testing.T) {
+	dir := t.TempDir()
+	if s, err := LoadSettings(dir); err != nil || s.NoNotify {
+		t.Fatalf("sin archivo se esperan los valores por defecto: %+v %v", s, err)
+	}
+	if err := SaveSettings(dir, Settings{NoNotify: true}); err != nil {
+		t.Fatal(err)
+	}
+	if s, err := LoadSettings(dir); err != nil || !s.NoNotify {
+		t.Fatalf("no se guardó: %+v %v", s, err)
+	}
+	if mode(t, filepath.Join(dir, "settings.json")) != 0o600 {
+		t.Error("settings.json debe ser privado")
+	}
+	os.WriteFile(filepath.Join(dir, "settings.json"), []byte("{roto"), 0o600)
+	if s, err := LoadSettings(dir); err == nil || s.NoNotify {
+		t.Fatalf("un archivo roto da error y valores por defecto: %+v %v", s, err)
+	}
+	for v, want := range map[string]bool{"": false, "1": false, "0": true, "off": true, "false": true, "no": true} {
+		t.Setenv(EnvNotify, v)
+		if NotifyForcedOff() != want {
+			t.Errorf("%s=%q: NotifyForcedOff = %v", EnvNotify, v, !want)
+		}
 	}
 }
 
@@ -880,7 +1032,7 @@ func TestUploadDownload(t *testing.T) {
 	if err := os.WriteFile(path, content, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	msg, err := c.UploadFile(ctxT(t), 1, path)
+	msg, err := c.UploadFile(ctxT(t), 1, path, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -923,15 +1075,15 @@ func TestUploadDownload(t *testing.T) {
 	// Over the limit: refused locally, nothing is sent.
 	big := filepath.Join(src, "grande.bin")
 	os.WriteFile(big, make([]byte, 2<<10), 0o644)
-	_, err = c.UploadFile(ctxT(t), 1, big)
+	_, err = c.UploadFile(ctxT(t), 1, big, 0)
 	var api *APIError
 	if !errors.As(err, &api) || api.Code != proto.ErrTooLarge {
 		t.Fatalf("se esperaba too_large, llegó %v", err)
 	}
-	if _, err := c.UploadFile(ctxT(t), 1, filepath.Join(src, "no-existe")); err == nil {
+	if _, err := c.UploadFile(ctxT(t), 1, filepath.Join(src, "no-existe"), 0); err == nil {
 		t.Fatal("se esperaba error por archivo inexistente")
 	}
-	if _, err := c.UploadFile(ctxT(t), 1, src); err == nil {
+	if _, err := c.UploadFile(ctxT(t), 1, src, 0); err == nil {
 		t.Fatal("se esperaba error por carpeta")
 	}
 	if _, err := c.DownloadFile(ctxT(t), 9999, dest); !errors.As(err, &api) || api.Code != proto.ErrNotFound {

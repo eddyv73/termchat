@@ -490,8 +490,18 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, tooLarge)
 		return
 	}
+	var replyTo int64
+	if v := r.URL.Query().Get("reply_to"); v != "" {
+		if replyTo, err = strconv.ParseInt(v, 10, 64); err != nil {
+			writeErr(w, errBadRequest("Identificador de mensaje inválido (reply_to)."))
+			return
+		}
+	}
 	s.mu.Lock()
 	_, err = s.requireMember(convID, u.ID)
+	if err == nil {
+		err = s.checkReplyTarget(convID, replyTo)
+	}
 	s.mu.Unlock()
 	if err != nil {
 		writeErr(w, s.toAPIErr(err))
@@ -518,7 +528,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	msg, err := s.storeFile(u, convID, name, buf.Bytes())
+	msg, err := s.storeFile(u, convID, name, buf.Bytes(), replyTo)
 	if err != nil {
 		writeErr(w, s.toAPIErr(err))
 		return
@@ -527,7 +537,9 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 }
 
 // storeFile seals data to disk and posts the message that carries it.
-func (s *Server) storeFile(u proto.User, convID int64, name string, data []byte) (proto.Message, error) {
+// replyTo (0 = none) was validated by the caller; if the original is deleted
+// while the upload is in flight the answer simply shows it as gone.
+func (s *Server) storeFile(u proto.User, convID int64, name string, data []byte, replyTo int64) (proto.Message, error) {
 	var msg proto.Message
 	// 1. Reserve the file ID: it is the associated data of both seals.
 	res, err := s.db.Exec(`INSERT INTO files(conv_id, uploader, size, name, created) VALUES(?, ?, ?, x'', ?)`,
@@ -573,7 +585,7 @@ func (s *Server) storeFile(u proto.User, convID int64, name string, data []byte)
 	if _, err := s.db.Exec(`UPDATE files SET name = ? WHERE id = ?`, sealedName, id); err != nil {
 		return msg, err
 	}
-	msg, err = s.insertMessage(convID, u, "", &proto.File{ID: id, Name: name, Size: int64(len(data))})
+	msg, err = s.insertMessage(convID, u, "", &proto.File{ID: id, Name: name, Size: int64(len(data))}, replyTo)
 	if err != nil {
 		return msg, err
 	}

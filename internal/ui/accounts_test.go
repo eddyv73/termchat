@@ -86,7 +86,7 @@ func TestSessionMenuEntries(t *testing.T) {
 	hs := newMain(t, 80, 24, false)
 	hs.key("ctrl+s")
 	got := strings.Join(hs.menuLabels(), "|")
-	if got != "Cambiar contraseña|Sesiones abiertas|Atajos de teclado|Cerrar sesión|Salir de termchat" {
+	if got != "Cambiar contraseña|Sesiones abiertas|Buscar mensajes…|Desactivar notificaciones de escritorio|Atajos de teclado|Cerrar sesión|Salir de termchat" {
 		t.Fatalf("menú de sesión de un usuario normal: %s", got)
 	}
 	t.Log("\n" + hs.screen())
@@ -95,7 +95,7 @@ func TestSessionMenuEntries(t *testing.T) {
 	hs = newMain(t, 80, 24, true)
 	hs.clickRegion(rgTopUser, 0, 0)
 	got = strings.Join(hs.menuLabels(), "|")
-	if got != "Cambiar contraseña|Sesiones abiertas|Usuarios|Crear invitación|Atajos de teclado|Cerrar sesión|Salir de termchat" {
+	if got != "Cambiar contraseña|Sesiones abiertas|Usuarios|Crear invitación|Buscar mensajes…|Desactivar notificaciones de escritorio|Atajos de teclado|Cerrar sesión|Salir de termchat" {
 		t.Fatalf("menú de sesión de un admin: %s", got)
 	}
 	checkFrame(t, hs.m, "menú de sesión")
@@ -120,7 +120,8 @@ func TestHelpShowsVersionAndNewShortcuts(t *testing.T) {
 	hs := newMain(t, 100, 30, false)
 	hs.m.opts.Version = "v1.4.0"
 	hs.key("f1")
-	scr := hs.want("termchat v1.4.0", "Menú de sesión: contraseña, sesiones, usuarios")
+	scr := hs.want("termchat v1.4.0", "Menú de sesión: contraseña, sesiones, usuarios", "Buscar mensajes", "Mensaje elegido: responder",
+		"Editar tu último mensaje", "Salto de línea al escribir", "Silenciar el chat")
 	t.Log("\n" + scr)
 	checkFrame(t, hs.m, "ayuda")
 	hs.key("esc")

@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"image/color"
 	"strings"
 	"unicode"
 
@@ -19,10 +20,16 @@ var (
 	cPanel = lipgloss.Color("#2C2C2E")
 	cWhite = lipgloss.Color("#FFFFFF")
 
-	stMine       = lipgloss.NewStyle().Background(cBlue).Foreground(cWhite)
-	stTheirs     = lipgloss.NewStyle().Background(cGray).Foreground(cWhite)
-	stMineMeta   = lipgloss.NewStyle().Background(cBlue).Foreground(lipgloss.Color("#C7D8FB"))
+	stMine     = lipgloss.NewStyle().Background(cBlue).Foreground(cWhite)
+	stTheirs   = lipgloss.NewStyle().Background(cGray).Foreground(cWhite)
+	stMineMeta = lipgloss.NewStyle().Background(cBlue).Foreground(lipgloss.Color("#C7D8FB"))
+	// stRead is the ✓✓ of a message everybody has read, on the own bubble.
+	stRead = lipgloss.NewStyle().Background(cBlue).Foreground(lipgloss.Color("#7DF9AA")).Bold(true)
+	// A message just reached by a jump is shown like this for a moment.
+	stFlash      = lipgloss.NewStyle().Background(cAmber).Foreground(lipgloss.Color("#000000"))
+	stFlashMeta  = lipgloss.NewStyle().Background(cAmber).Foreground(lipgloss.Color("#3A3A3C"))
 	stTheirsMeta = lipgloss.NewStyle().Background(cGray).Foreground(cDim)
+	stPlain      = lipgloss.NewStyle()
 	stDim        = lipgloss.NewStyle().Foreground(cDim)
 	stBold       = lipgloss.NewStyle().Bold(true)
 	stBar        = lipgloss.NewStyle().Background(cBar).Foreground(cWhite)
@@ -31,6 +38,7 @@ var (
 	stSection    = lipgloss.NewStyle().Foreground(cDim).Bold(true)
 	stGroup      = lipgloss.NewStyle().Foreground(lipgloss.Color("#64D2FF")).Bold(true)
 	stBadge      = lipgloss.NewStyle().Background(cGreen).Foreground(lipgloss.Color("#000000")).Bold(true)
+	stBadgeMuted = lipgloss.NewStyle().Background(cGray).Foreground(cDim)
 	stCurrent    = lipgloss.NewStyle().Background(cGray).Foreground(cWhite).Bold(true)
 	stSelect     = lipgloss.NewStyle().Background(cBlue).Foreground(cWhite).Bold(true)
 	stButton     = lipgloss.NewStyle().Foreground(cBlue).Bold(true)
@@ -45,15 +53,18 @@ var (
 )
 
 // nameColors tell senders apart in channels and groups; all are readable
-// on the gray bubble.
+// on the gray bubble. The colour depends only on the user ID, so it is the
+// same for everyone and stable.
 var nameColors = []string{"#FF9F0A", "#30D158", "#64D2FF", "#FF6482", "#BF5AF2", "#FFD60A", "#66D4CF", "#FF8A65"}
 
-// nameStyle is the style of a sender's name inside their bubble. The colour
-// depends only on the user ID, so it is the same for everyone and stable.
-func nameStyle(user int64) lipgloss.Style {
-	c := nameColors[int(uint64(user)%uint64(len(nameColors)))]
-	return lipgloss.NewStyle().Background(cGray).Foreground(lipgloss.Color(c)).Bold(true)
+// nameColor is the colour that stands for a user wherever their name shows.
+func nameColor(user int64) color.Color {
+	return lipgloss.Color(nameColors[int(uint64(user)%uint64(len(nameColors)))])
 }
+
+// flat puts text on one line: line breaks and runs of blanks become one
+// space (chat-list previews, quotes, notifications).
+func flat(s string) string { return strings.Join(strings.Fields(clean(s, false)), " ") }
 
 func spaces(n int) string {
 	if n <= 0 {

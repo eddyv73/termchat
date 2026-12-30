@@ -42,6 +42,12 @@ func (m *Model) onKey(msg tea.KeyPressMsg) tea.Cmd {
 	case "ctrl+s":
 		m.openAppMenu(1, 1)
 		return nil
+	case "ctrl+f":
+		return m.showSearch(m.current)
+	case "ctrl+e":
+		return m.editLast()
+	case "f3":
+		return m.toggleMute(m.current)
 	case "f1":
 		m.dialog = helpDialog(m.opts.Version)
 		return nil
@@ -87,7 +93,7 @@ func (m *Model) inputKey(msg tea.KeyPressMsg) tea.Cmd {
 			return m.setFocus(focusMessages)
 		}
 	case "esc":
-		return nil
+		return m.cancelCompose()
 	}
 	cmd := m.forwardToInput(msg)
 	m.maybeTyping()
@@ -123,6 +129,8 @@ func (m *Model) sidebarKey(key string) tea.Cmd {
 	case "m":
 		m.contextMenu()
 		return nil
+	case "s":
+		return m.toggleMute(m.sideSel)
 	case "esc":
 		return m.setFocus(focusInput)
 	default:
@@ -212,6 +220,16 @@ func (m *Model) messagesKey(key string) tea.Cmd {
 			return m.copyText(msg.File.Name)
 		}
 		return m.copyText(msg.Text)
+	case "r":
+		return m.startReply(c.msgs[c.sel])
+	case "e":
+		return m.startEdit(c.msgs[c.sel])
+	case "o":
+		if c.msgs[c.sel].Reply == nil {
+			m.say("Ese mensaje no responde a otro.")
+			return nil
+		}
+		return m.jumpToQuoted(c.msgs[c.sel])
 	default:
 		return nil
 	}

@@ -35,8 +35,9 @@ const (
 
 // Event is one decoded server frame or a local connection-state change.
 // Data holds the typed payload for Type (for example proto.ReadyData for
-// proto.EvReady, proto.Message for proto.EvMessage, proto.ConvRef for
-// proto.EvConvGone); it is nil for payload-less events.
+// proto.EvReady, proto.Message for proto.EvMessage and proto.EvEdited,
+// proto.ConvRef for proto.EvConvGone); it is nil for payload-less events.
+// Several types share a payload type, so handlers must look at Type too.
 type Event struct {
 	Type string
 	Ref  string
@@ -531,6 +532,12 @@ func decode(env proto.Envelope) (Event, error) {
 		ev.Data, err = unpack[proto.SessionsData](env)
 	case proto.EvTempPassword:
 		ev.Data, err = unpack[proto.TempPasswordData](env)
+	case proto.EvEdited:
+		ev.Data, err = unpack[proto.Message](env)
+	case proto.EvRead:
+		ev.Data, err = unpack[proto.ReadEvent](env)
+	case proto.EvSearch:
+		ev.Data, err = unpack[proto.SearchData](env)
 	default:
 		err = fmt.Errorf("unknown event %q", env.Type)
 	}
@@ -560,8 +567,29 @@ func (c *Client) send(typ string, data any) (string, error) {
 
 // Typed helpers, one per proto.Cmd*. Each returns the Ref of the request.
 
-func (c *Client) Send(conv int64, text string) (string, error) {
-	return c.send(proto.CmdSend, proto.SendData{Conv: conv, Text: text})
+// Send posts text into conv. replyTo is the ID of the message of the same
+// conversation being answered, or 0.
+func (c *Client) Send(conv int64, text string, replyTo int64) (string, error) {
+	return c.send(proto.CmdSend, proto.SendData{Conv: conv, Text: text, ReplyTo: replyTo})
+}
+
+// Edit replaces the text of one of the user's own text messages (reply:
+// proto.EvEdited, also sent to every member).
+func (c *Client) Edit(msg int64, text string) (string, error) {
+	return c.send(proto.CmdEdit, proto.EditData{Msg: msg, Text: text})
+}
+
+// Search looks for messages containing query (reply: proto.EvSearch). conv 0
+// searches every conversation of the user; before continues an earlier
+// search from SearchData.Next.
+func (c *Client) Search(query string, conv, before int64, limit int) (string, error) {
+	return c.send(proto.CmdSearch, proto.SearchReq{Query: query, Conv: conv, Before: before, Limit: limit})
+}
+
+// Mute turns the user's own mute setting of a conversation on or off (reply:
+// proto.EvConv, also sent to the user's other sessions).
+func (c *Client) Mute(conv int64, on bool) (string, error) {
+	return c.send(proto.CmdMute, proto.MuteData{Conv: conv, On: on})
 }
 
 func (c *Client) History(conv, before int64, limit int) (string, error) {

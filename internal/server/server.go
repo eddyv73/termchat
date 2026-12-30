@@ -89,6 +89,8 @@ type Server struct {
 	// known is the user list as last published to clients; syncTick diffs
 	// the database against it to find changes made by the admin CLI.
 	known map[int64]proto.User
+	// searchScan overrides searchScanMax when positive (tests).
+	searchScan int
 }
 
 // New opens (or creates) the data directory and database.

@@ -449,3 +449,200 @@ func TestMigrateFreshAndGuards(t *testing.T) {
 		t.Fatalf("se abrió una base de datos de una versión futura: %v", err)
 	}
 }
+
+// makeV2DB builds a data directory as the release with schema 2 left it: the
+// oldest fixture upgraded by that release's own migrations and nothing more.
+func makeV2DB(t *testing.T) *oldDB {
+	t.Helper()
+	o := makeOldDB(t)
+	path := filepath.Join(o.dir, dbFileName)
+	db, err := openDB(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	current := schemaVersion
+	schemaVersion = 2
+	defer func() { schemaVersion = current }()
+	if err := migrateDB(db, path, time.Now().UnixMilli(), func(string, ...any) {}); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := dbVersion(db); v != 2 {
+		t.Fatalf("la base de prueba quedó en la versión %d", v)
+	}
+	// State that only exists from version 2 on, to see it survive.
+	if _, err := db.Exec(`UPDATE members SET read_mark = 1 WHERE conv_id = ? AND user_id = ?`, o.general, o.beto); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path + ".v0.bak"); err != nil {
+		t.Fatal(err)
+	}
+	return o
+}
+
+func TestMigrateV2ToV3(t *testing.T) {
+	if schemaVersion < 3 {
+		t.Fatalf("schemaVersion = %d", schemaVersion)
+	}
+	o := makeV2DB(t)
+	var logs bytes.Buffer
+	open := func() *env {
+		return newEnvAt(t, o.dir, func(c *Config) { c.Logger = logTo(&logs) })
+	}
+	raw, err := sql.Open("sqlite", "file:"+filepath.Join(o.dir, dbFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := tableCounts(t, raw)
+	var groupAdmins int
+	raw.QueryRow(`SELECT COUNT(*) FROM members WHERE admin = 1`).Scan(&groupAdmins)
+	raw.Close()
+
+	e := open()
+	if v, err := dbVersion(e.srv.db); err != nil || v != schemaVersion {
+		t.Fatalf("versión del esquema tras migrar: %d (%v)", v, err)
+	}
+	if after := tableCounts(t, e.srv.db); !sameCounts(before, after) {
+		t.Fatalf("la migración cambió los datos: %+v -> %+v", before, after)
+	}
+	// The backup holds the version 2 database, untouched.
+	bak := filepath.Join(o.dir, dbFileName+".v2.bak")
+	if fi, err := os.Stat(bak); err != nil || fi.Size() == 0 || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("respaldo previo a la migración: %v %v", fi, err)
+	}
+	bdb, err := sql.Open("sqlite", "file:"+bak)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := tableCounts(t, bdb); !sameCounts(got, before) {
+		t.Fatalf("el respaldo no tiene los datos: %+v", got)
+	}
+	if v, _ := dbVersion(bdb); v != 2 {
+		t.Fatalf("versión del respaldo: %d", v)
+	}
+	if _, err := bdb.Exec(`SELECT reply_to FROM messages`); err == nil {
+		t.Fatal("el respaldo debía conservar el esquema 2")
+	}
+	if _, err := bdb.Exec(`SELECT disabled FROM users`); err != nil {
+		t.Fatalf("el respaldo no es de la versión 2: %v", err)
+	}
+	bdb.Close()
+	if l := logs.String(); !strings.Contains(l, "respaldada") || !strings.Contains(l, "versión 2 -> 3") || strings.Contains(l, "1 -> 2") {
+		t.Fatalf("log de la migración: %q", l)
+	}
+	if _, err := os.Stat(filepath.Join(o.dir, dbFileName+".v0.bak")); err == nil {
+		t.Fatal("respaldo de una versión que no era la de partida")
+	}
+
+	// The new columns start neutral and nothing from version 2 was lost.
+	var n int
+	e.srv.db.QueryRow(`SELECT COUNT(*) FROM messages WHERE reply_to <> 0 OR edited <> 0`).Scan(&n)
+	if n != 0 {
+		t.Fatalf("%d mensajes viejos con respuesta o edición", n)
+	}
+	e.srv.db.QueryRow(`SELECT COUNT(*) FROM members WHERE muted <> 0`).Scan(&n)
+	if n != 0 {
+		t.Fatalf("%d conversaciones silenciadas de la nada", n)
+	}
+	e.srv.db.QueryRow(`SELECT COUNT(*) FROM members WHERE admin = 1`).Scan(&n)
+	if n != groupAdmins || n == 0 {
+		t.Fatalf("admins de grupo: %d -> %d", groupAdmins, n)
+	}
+
+	wAna, wBeto := e.dial(o.anaToken), e.dial(o.betoToken)
+	h := wAna.history(o.general, 0, 0)
+	if len(h.Messages) != 2 || h.Messages[0].Text != "hola a todos" || h.Messages[1].Text != "hola ana" {
+		t.Fatalf("historial de #general: %+v", h.Messages)
+	}
+	for _, m := range h.Messages {
+		if m.Edited != 0 || m.Reply != nil {
+			t.Fatalf("mensaje viejo con datos nuevos: %+v", m)
+		}
+	}
+	c, _ := wBeto.conv(o.general)
+	if c.Muted || c.Unread != 0 || c.Last == nil || c.Last.Text != "hola ana" {
+		// beto's mark was 1, and the only later message is his own.
+		t.Fatalf("vista de #general para beto: %+v", c)
+	}
+	if c, _ := wAna.conv(o.general); c.Unread != 1 || len(c.Reads) != 2 {
+		t.Fatalf("vista de #general para ana: %+v", c)
+	} else {
+		for _, r := range c.Reads {
+			if want := map[int64]int64{o.beto: 1, o.caro: 0}[r.User]; r.Msg != want {
+				t.Fatalf("marcas de lectura migradas: %+v", c.Reads)
+			}
+		}
+	}
+	if c, _ := wBeto.conv(o.group); !c.Admin || c.Last == nil || c.Last.File == nil {
+		t.Fatalf("vista del grupo: %+v", c)
+	}
+	if resp, body := e.download(o.betoToken, o.fileID); resp.StatusCode != 200 || !bytes.Equal(body, o.fileData) {
+		t.Fatalf("archivo viejo: %d %q", resp.StatusCode, body)
+	}
+
+	// Old messages take the new features.
+	first, second := h.Messages[0], h.Messages[1]
+	ans := wBeto.reply(o.general, first.ID, "respuesta nueva")
+	if ans.Reply == nil || ans.Reply.Text != "hola a todos" || ans.Reply.FromName != "ana" {
+		t.Fatalf("respuesta a un mensaje viejo: %+v", ans.Reply)
+	}
+	var ed proto.Message
+	wBeto.ok(proto.CmdEdit, proto.EditData{Msg: second.ID, Text: "hola ana, editado"}, proto.EvEdited, &ed)
+	if ed.Edited == 0 || ed.At != second.At {
+		t.Fatalf("edición de un mensaje viejo: %+v", ed)
+	}
+	wBeto.ok(proto.CmdMute, proto.MuteData{Conv: o.group, On: true}, proto.EvConv, nil)
+	if sd := wAna.search(proto.SearchReq{Query: "EDITADO"}); len(sd.Messages) != 1 || sd.Messages[0].ID != second.ID {
+		t.Fatalf("búsqueda sobre datos migrados: %+v", sd.Messages)
+	}
+	counts := tableCounts(t, e.srv.db)
+
+	// Restarting is a no-op.
+	wAna.close()
+	wBeto.close()
+	e.stop()
+	if err := os.Remove(bak); err != nil {
+		t.Fatal(err)
+	}
+	logs.Reset()
+	e = open()
+	if _, err := os.Stat(bak); err == nil {
+		t.Fatal("se respaldó de nuevo una base de datos ya migrada")
+	}
+	if strings.Contains(logs.String(), "esquema") {
+		t.Fatalf("la migración corrió dos veces: %q", logs.String())
+	}
+	if again := tableCounts(t, e.srv.db); !sameCounts(again, counts) {
+		t.Fatalf("el reinicio cambió los datos: %+v -> %+v", counts, again)
+	}
+	wBeto = e.dial(o.betoToken)
+	h = wBeto.history(o.general, 0, 0)
+	if len(h.Messages) != 3 || h.Messages[1].Text != "hola ana, editado" || h.Messages[1].Edited != ed.Edited || h.Messages[2].Reply == nil {
+		t.Fatalf("historial tras reiniciar: %+v", h.Messages)
+	}
+	if c, _ := wBeto.conv(o.group); !c.Muted {
+		t.Fatalf("grupo tras reiniciar: %+v", c)
+	}
+
+	// A failed step 3 leaves a version 2 database exactly as it was.
+	o2 := makeV2DB(t)
+	path := filepath.Join(o2.dir, dbFileName)
+	db, err := openDB(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	// Sabotage: the last column the migration adds already exists.
+	if _, err := db.Exec(`ALTER TABLE members ADD COLUMN muted INTEGER`); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrateDB(db, path, 1, t.Logf); err == nil {
+		t.Fatal("la migración saboteada no falló")
+	}
+	if v, _ := dbVersion(db); v != 2 {
+		t.Fatalf("una migración fallida debía quedar en la versión 2, no %d", v)
+	}
+	if _, err := db.Exec(`SELECT reply_to FROM messages`); err == nil {
+		t.Fatal("la migración fallida dejó cambios a medias")
+	}
+}

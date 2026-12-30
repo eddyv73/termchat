@@ -91,7 +91,8 @@ func letters(img *image.RGBA) []string {
 func TestImageDetectionAndLabels(t *testing.T) {
 	for name, want := range map[string]bool{
 		"foto.png": true, "FOTO.JPG": true, "a.b.jpeg": true, "anim.gif": true,
-		"notas.pdf": false, "png": false, "foto.png.zip": false, "x.webp": false, "x.bmp": false, "": false,
+		"x.webp": true, "X.BMP": true,
+		"notas.pdf": false, "png": false, "foto.png.zip": false, "x.tiff": false, "x.svg": false, "": false,
 	} {
 		if isImageName(name) != want {
 			t.Errorf("isImageName(%q) = %v", name, !want)

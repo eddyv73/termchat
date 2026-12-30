@@ -4,7 +4,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"strings"
 
 	tea "charm.land/bubbletea/v2"
 
@@ -18,6 +17,9 @@ func (m *Model) openConv(id int64) tea.Cmd {
 	if c == nil {
 		return nil
 	}
+	if id != m.current {
+		m.cancelCompose() // an answer or an edit belongs to the chat it began in
+	}
 	m.current, m.sideSel = id, id
 	c.scroll, c.sel = 0, -1
 	m.typingSent = m.typingSent.AddDate(-1, 0, 0)
@@ -29,14 +31,26 @@ func (m *Model) openConv(id int64) tea.Cmd {
 
 func (m *Model) sendInput() {
 	c := m.cur()
-	text := strings.TrimSpace(m.input.Value())
-	if c == nil || text == "" {
+	text := m.outgoing()
+	if c == nil {
 		return
 	}
-	if _, ok := m.do(m.backend.Send(c.ID, text)); !ok {
+	if m.editing != nil {
+		m.sendEdit(text)
+		return
+	}
+	if text == "" {
+		return
+	}
+	var replyTo int64
+	if m.replyTo != nil && m.replyTo.Conv == c.ID {
+		replyTo = m.replyTo.ID
+	}
+	if _, ok := m.do(m.backend.Send(c.ID, text, replyTo)); !ok {
 		return // the text stays in the input so nothing is lost
 	}
-	m.input.Reset()
+	m.setInput("")
+	m.replyTo = nil
 	c.scroll = 0
 	m.typingSent = m.typingSent.AddDate(-1, 0, 0)
 }
@@ -195,11 +209,17 @@ func (m *Model) checkUpload(path string) (string, error) {
 	return path, nil
 }
 
+// upload sends a file; when a message of that chat is being answered, the
+// file is the answer.
 func (m *Model) upload(conv int64, path string) tea.Cmd {
 	b, gen, name := m.backend, m.gen, filepath.Base(path)
+	var replyTo int64
+	if m.replyTo != nil && m.replyTo.Conv == conv {
+		replyTo = m.replyTo.ID
+	}
 	return func() tea.Msg {
-		_, err := b.Upload(conv, path)
-		return uploadDoneMsg{gen: gen, name: name, err: err}
+		_, err := b.Upload(conv, path, replyTo)
+		return uploadDoneMsg{gen: gen, name: name, replyTo: replyTo, err: err}
 	}
 }
 
@@ -216,6 +236,9 @@ func (m *Model) onUploadDone(msg uploadDoneMsg) {
 	if attach {
 		m.dialog = nil
 	}
+	if m.replyTo != nil && msg.replyTo == m.replyTo.ID {
+		m.replyTo = nil // answered with the file
+	}
 	m.say("Archivo enviado: " + msg.name)
 }
 
@@ -231,7 +254,7 @@ func (m *Model) toLogin(reason string) tea.Cmd {
 	m.screen = screenLogin
 	m.me = proto.User{}
 	m.resetChat()
-	m.input.Reset()
+	m.setInput("")
 	m.login.busy = false
 	m.login.err = reason
 	m.login.fields[lfPass].Reset()

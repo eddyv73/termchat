@@ -15,6 +15,8 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	_ "golang.org/x/image/bmp"
+	_ "golang.org/x/image/webp" // still images; of an animation, nothing
 
 	"github.com/eddyv73/termchat/internal/client"
 	"github.com/eddyv73/termchat/internal/proto"
@@ -36,7 +38,7 @@ var panelRGB = color.RGBA{0x2C, 0x2C, 0x2E, 0xFF}
 // isImageName reports whether a file name has a previewable extension.
 func isImageName(name string) bool {
 	switch strings.ToLower(filepath.Ext(name)) {
-	case ".png", ".jpg", ".jpeg", ".gif":
+	case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp":
 		return true
 	}
 	return false
@@ -223,6 +225,17 @@ func (m *Model) openFile(msg proto.Message) tea.Cmd {
 	return m.download(msg)
 }
 
+// openFileFrom is openFile for a dialog that lists files: the preview popup
+// opens over it and closing the popup returns to the list.
+func (m *Model) openFileFrom(msg proto.Message) tea.Cmd {
+	list := m.dialog
+	cmd := m.openFile(msg)
+	if m.dialog != nil && m.dialog != list && m.dialog.kind == dlgImage {
+		m.dialog.parent = list
+	}
+	return cmd
+}
+
 // viewImage opens the preview popup, loading the image when it is not cached.
 func (m *Model) viewImage(msg proto.Message) tea.Cmd {
 	if msg.File == nil || m.backend == nil {
@@ -230,8 +243,7 @@ func (m *Model) viewImage(msg proto.Message) tea.Cmd {
 	}
 	v := &imageView{msg: msg, pic: m.cachedPicture(msg.File.ID)}
 	save := func(m *Model) tea.Cmd {
-		m.dialog = nil
-		return m.download(msg)
+		return tea.Batch(closeDialog(m), m.download(msg))
 	}
 	d := &dialog{kind: dlgImage, conv: msg.Conv, img: v,
 		title: m.imageTitle(v),
@@ -289,7 +301,7 @@ func (m *Model) onImageLoaded(msg imageLoadedMsg) tea.Cmd {
 			m.warn("No se pudo mostrar " + name + ": " + msg.err.Error())
 			return nil
 		}
-		m.dialog = nil
+		m.dialog = d.parent
 		cmd := m.download(msg.msg)
 		m.warn("No se pudo mostrar " + name + " (" + msg.err.Error() + "); se descarga.")
 		return cmd

@@ -26,7 +26,12 @@ type Backend interface {
 	// token the server returned.
 	ChangePassword(old, new string) (proto.AuthResp, error)
 
-	Send(conv int64, text string) (string, error)
+	// Send posts a message; replyTo is the message being answered, or 0.
+	Send(conv int64, text string, replyTo int64) (string, error)
+	Edit(msg int64, text string) (string, error)
+	// Search: conv 0 is every chat; before continues from SearchData.Next.
+	Search(query string, conv, before int64, limit int) (string, error)
+	Mute(conv int64, on bool) (string, error)
 	History(conv, before int64, limit int) (string, error)
 	Create(kind, name string, members []int64) (string, error)
 	Leave(conv int64) (string, error)
@@ -47,7 +52,7 @@ type Backend interface {
 	Kick(conv, user int64) (string, error)
 	SetGroupAdmin(conv, user int64, on bool) (string, error)
 
-	Upload(conv int64, path string) (proto.Message, error)
+	Upload(conv int64, path string, replyTo int64) (proto.Message, error)
 	Download(fileID int64) (string, error)
 	// Fetch returns a file's bytes in memory (image previews).
 	Fetch(fileID int64) ([]byte, error)
@@ -91,10 +96,10 @@ func (b clientBackend) ChangePassword(old, new string) (proto.AuthResp, error) {
 	return b.Client.ChangePassword(ctx, old, new)
 }
 
-func (b clientBackend) Upload(conv int64, path string) (proto.Message, error) {
+func (b clientBackend) Upload(conv int64, path string, replyTo int64) (proto.Message, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), transferTimeout)
 	defer cancel()
-	return b.Client.UploadFile(ctx, conv, path)
+	return b.Client.UploadFile(ctx, conv, path, replyTo)
 }
 
 func (b clientBackend) Download(fileID int64) (string, error) {

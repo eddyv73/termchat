@@ -6,7 +6,6 @@ import (
 	"errors"
 	"os"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/eddyv73/termchat/internal/proto"
 )
@@ -76,6 +75,12 @@ func (s *Server) handleCmd(c *conn, env proto.Envelope) error {
 		return s.cmdKick(c, env)
 	case proto.CmdSetGroupAdmin:
 		return s.cmdSetGroupAdmin(c, env)
+	case proto.CmdEdit:
+		return s.cmdEdit(c, env)
+	case proto.CmdSearch:
+		return s.cmdSearch(c, env)
+	case proto.CmdMute:
+		return s.cmdMute(c, env)
 	}
 	return errBadRequest("Comando desconocido: " + env.Type)
 }
@@ -116,17 +121,17 @@ func (s *Server) cmdSend(c *conn, env proto.Envelope) error {
 	if err != nil {
 		return err
 	}
-	text := strings.TrimSpace(d.Text)
-	if !utf8.ValidString(text) {
-		return errBadRequest("El mensaje no es texto válido.")
-	}
-	if n := utf8.RuneCountInString(text); n < 1 || n > maxTextChars {
-		return errBadRequest("El mensaje debe tener entre 1 y 4000 caracteres.")
+	text, err := cleanText(d.Text)
+	if err != nil {
+		return err
 	}
 	if _, err := s.requireMember(d.Conv, c.user.ID); err != nil {
 		return err
 	}
-	msg, err := s.insertMessage(d.Conv, c.user, text, nil)
+	if err := s.checkReplyTarget(d.Conv, d.ReplyTo); err != nil {
+		return err
+	}
+	msg, err := s.insertMessage(d.Conv, c.user, text, nil, d.ReplyTo)
 	if err != nil {
 		return err
 	}
@@ -462,7 +467,28 @@ func (s *Server) cmdRead(c *conn, env proto.Envelope) error {
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 || len(s.conns[c.user.ID]) < 2 {
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil
+	}
+	var mark int64
+	if err := s.db.QueryRow(`SELECT read_mark FROM members WHERE conv_id = ? AND user_id = ?`, d.Conv, c.user.ID).Scan(&mark); err != nil {
+		return err
+	}
+	// Everyone but the connection that read: the other members, and the
+	// reader's other sessions.
+	ids, err := s.memberIDs(d.Conv)
+	if err != nil {
+		return err
+	}
+	read := pack(proto.EvRead, "", proto.ReadEvent{Conv: d.Conv, User: c.user.ID, Msg: mark})
+	for _, id := range ids {
+		for oc := range s.conns[id] {
+			if oc != c {
+				oc.enqueue(read)
+			}
+		}
+	}
+	if len(s.conns[c.user.ID]) < 2 {
 		return nil
 	}
 	// Keep the user's other sessions in step with the new unread count.

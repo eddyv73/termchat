@@ -1,8 +1,11 @@
 package ui
 
 import (
+	"strings"
 	"time"
 
+	"charm.land/bubbles/v2/key"
+	"charm.land/bubbles/v2/textarea"
 	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
 
@@ -38,6 +41,11 @@ const sideNew int64 = -1
 
 const (
 	historyPage    = 50
+	jumpPage       = 200 // page size while paging back towards a message
+	jumpPages      = 10  // how many of those a jump may ask for
+	flashShown     = 2 * time.Second
+	maxInputRows   = 5   // the input grows up to this many rows, then scrolls
+	maxInputLines  = 400 // visual lines the input accepts in total
 	typingThrottle = 2 * time.Second
 	typingShown    = 4 * time.Second
 	noticeShown    = 6 * time.Second
@@ -58,7 +66,7 @@ type conv struct {
 
 // pendingReq remembers what a request Ref was for.
 type pendingReq struct {
-	kind string // "open", "note", "mark", "history", "leave", "rename", "kick"
+	kind string // "open", "note", "mark", "history", "leave", "rename", "kick", "search", "mute"
 	note string
 	conv int64
 	// keep leaves the dialog that sent the request open when it succeeds
@@ -81,6 +89,17 @@ type Options struct {
 	ResumeMustChange bool
 	// Version is shown in the help dialog.
 	Version string
+	// NoNotify is the saved setting that turns desktop notifications off.
+	NoNotify bool
+	// NotifyLocked says the environment forces notifications off: the
+	// setting cannot be turned on from the interface.
+	NotifyLocked bool
+	// SaveNotify persists the notification setting when the user changes it.
+	SaveNotify func(on bool) error
+	// Notifier builds the command that raises one desktop notification. It
+	// defaults to the method that suits the terminal and system (see
+	// notify.go); tests replace it.
+	Notifier func(title, body string) tea.Cmd
 	// Now replaces time.Now (tests).
 	Now func() time.Time
 }
@@ -110,8 +129,19 @@ type Model struct {
 	focus      focusArea
 	sideSel    int64
 	sideScroll int
-	input      textinput.Model
+	input      textarea.Model
+	inW        int // width the input was last laid out for
 	typingSent time.Time
+	// Composing: the message being answered or edited, if any. Both are
+	// copies; draft is what was in the input before an edit began.
+	replyTo *proto.Message
+	editing *proto.Message
+	draft   string
+	// jump is a pending "go to message"; flash marks the one just reached.
+	jump       *jumpState
+	flashConv  int64
+	flashMsg   int64
+	flashAt    time.Time
 	notice     string
 	noticeWarn bool
 	noticeAt   time.Time
@@ -121,6 +151,10 @@ type Model struct {
 	muted       bool
 	bellPending bool
 	bellAt      time.Time
+	// Desktop notifications.
+	notifyOn      bool
+	notifier      func(title, body string) tea.Cmd
+	notifyPending *notice
 
 	menu   *menu
 	dialog *dialog
@@ -149,9 +183,10 @@ type (
 		err error
 	}
 	uploadDoneMsg struct {
-		gen  int
-		name string
-		err  error
+		gen     int
+		name    string
+		replyTo int64 // the message the file answered, if any
+		err     error
 	}
 	downloadDoneMsg struct {
 		gen  int
@@ -178,10 +213,12 @@ func New(opts Options) *Model {
 	if m.now == nil {
 		m.now = time.Now
 	}
-	m.input = textinput.New()
-	m.input.Prompt = "› "
-	m.input.Placeholder = "Escribe un mensaje"
-	m.input.CharLimit = 4000
+	m.input = newMessageInput()
+	m.notifyOn = !opts.NoNotify && !opts.NotifyLocked
+	m.notifier = opts.Notifier
+	if m.notifier == nil {
+		m.notifier = defaultNotifier()
+	}
 	m.login = newLoginState(opts.Server)
 	m.resetChat()
 	if opts.Resume != nil {
@@ -218,6 +255,40 @@ func (m *Model) resetChat() {
 	m.notice = ""
 	m.images = nil
 	m.imgDraw = imageDrawing{}
+	m.replyTo, m.editing, m.draft = nil, nil, ""
+	m.jump = nil
+	m.flashMsg = 0
+	m.notifyPending = nil
+}
+
+// newMessageInput builds the multi-line message field: Enter is handled by
+// the model (it sends), so a line break is alt+enter, ctrl+j or, where the
+// terminal reports it, shift+enter.
+func newMessageInput() textarea.Model {
+	ta := textarea.New()
+	ta.ShowLineNumbers = false
+	ta.Prompt = ""
+	ta.SetPromptFunc(2, func(p textarea.PromptInfo) string {
+		if p.LineNumber == 0 {
+			return "› "
+		}
+		return "  "
+	})
+	ta.Placeholder = "Escribe un mensaje"
+	ta.CharLimit = 4000
+	ta.DynamicHeight = true
+	ta.MinHeight = 1
+	ta.MaxHeight = maxInputRows
+	ta.MaxContentHeight = maxInputLines
+	ta.KeyMap.InsertNewline = key.NewBinding(key.WithKeys("alt+enter", "ctrl+j", "shift+enter"))
+	st := ta.Styles()
+	for _, s := range []*textarea.StyleState{&st.Focused, &st.Blurred} {
+		s.Base, s.Text, s.CursorLine, s.Prompt, s.EndOfBuffer = stPlain, stPlain, stPlain, stPlain, stPlain
+		s.Placeholder = stDim
+	}
+	ta.SetStyles(st)
+	ta.SetWidth(40)
+	return ta
 }
 
 func tick() tea.Cmd {
@@ -332,18 +403,24 @@ func (m *Model) activeInput() *textinput.Model {
 		return nil
 	case m.screen == screenLogin:
 		return m.login.active()
-	case m.focus == focusInput:
-		return &m.input
 	}
 	return nil
 }
 
+// forwardToInput hands a message to whatever is being typed into: the field
+// of the open dialog, the login form, or the message input.
 func (m *Model) forwardToInput(msg tea.Msg) tea.Cmd {
+	var cmd tea.Cmd
+	if m.dialog == nil && m.screen == screenMain {
+		if m.focus == focusInput {
+			m.input, cmd = m.input.Update(msg)
+		}
+		return cmd
+	}
 	in := m.activeInput()
 	if in == nil {
 		return nil
 	}
-	var cmd tea.Cmd
 	*in, cmd = in.Update(msg)
 	return cmd
 }
@@ -354,6 +431,11 @@ func (m *Model) onPaste(msg tea.PasteMsg) tea.Cmd {
 	}
 	if m.dialog == nil && m.screen == screenMain && m.focus != focusInput {
 		m.setFocus(focusInput)
+	}
+	if m.dialog == nil && m.screen == screenMain {
+		// The message input keeps the line breaks of what is pasted, one
+		// per line whatever the line ending.
+		msg.Content = strings.NewReplacer("\r\n", "\n", "\r", "\n").Replace(msg.Content)
 	}
 	cmd := m.forwardToInput(msg)
 	if m.dialog == nil && m.screen == screenMain {
@@ -408,30 +490,51 @@ func (m *Model) cur() *conv { return m.convs[m.current] }
 // rings once.
 const bellEvery = 2 * time.Second
 
-// ring asks for the terminal bell for a message in c, unless the user is
-// already looking at that chat, sound is muted, or it rang a moment ago.
-func (m *Model) ring(c *conv) {
-	watching := c.ID == m.current && !m.blurred && m.screen == screenMain
-	if m.muted || watching || m.now().Sub(m.bellAt) < bellEvery {
+// watching reports whether the user is looking at c right now: it is the
+// open chat and the terminal window has the focus.
+func (m *Model) watching(c *conv) bool {
+	return c.ID == m.current && !m.blurred && m.screen == screenMain
+}
+
+// ring asks for the terminal bell and a desktop notification for a message
+// in c from someone else, unless the user is already looking at that chat,
+// the chat or everything (F2) is muted, or one went out a moment ago.
+func (m *Model) ring(c *conv, msg proto.Message) {
+	if m.muted || c.Muted || m.watching(c) || m.now().Sub(m.bellAt) < bellEvery {
 		return
 	}
 	m.bellPending, m.bellAt = true, m.now()
-}
-
-// takeBell returns the command that rings the bell if one is pending.
-func (m *Model) takeBell() tea.Cmd {
-	if !m.bellPending {
-		return nil
+	if m.notifyOn {
+		n := m.noticeFor(c, msg)
+		m.notifyPending = &n
 	}
-	m.bellPending = false
-	return tea.Raw("\a")
 }
 
-// unreadTotal is the number of unread messages across all chats.
+// takeBell returns the command that rings the bell and raises the desktop
+// notification, for whichever of them is pending.
+func (m *Model) takeBell() tea.Cmd {
+	var cmds []tea.Cmd
+	if m.bellPending {
+		m.bellPending = false
+		cmds = append(cmds, tea.Raw("\a"))
+	}
+	if n := m.notifyPending; n != nil {
+		m.notifyPending = nil
+		if m.notifier != nil {
+			cmds = append(cmds, m.notifier(n.title, n.body))
+		}
+	}
+	return tea.Batch(cmds...)
+}
+
+// unreadTotal is the number of unread messages across the chats that are not
+// muted (it feeds the window title).
 func (m *Model) unreadTotal() int {
 	n := 0
 	for _, c := range m.convs {
-		n += c.Unread
+		if !c.Muted {
+			n += c.Unread
+		}
 	}
 	return n
 }

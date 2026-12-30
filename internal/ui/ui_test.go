@@ -107,11 +107,21 @@ func (f *fakeBackend) Register(u, p, inv string) (proto.AuthResp, error) {
 	f.calls = append(f.calls, "register "+u+" "+inv)
 	return f.auth(u)
 }
-func (f *fakeBackend) Trust(fp string) error                  { f.trusted = append(f.trusted, fp); return nil }
-func (f *fakeBackend) Start(func(client.Event))               { f.started++ }
-func (f *fakeBackend) Close()                                 { f.closed++ }
-func (f *fakeBackend) Logout() error                          { f.loggedOut++; return nil }
-func (f *fakeBackend) Send(c int64, t string) (string, error) { return f.call("send %d %s", c, t) }
+func (f *fakeBackend) Trust(fp string) error    { f.trusted = append(f.trusted, fp); return nil }
+func (f *fakeBackend) Start(func(client.Event)) { f.started++ }
+func (f *fakeBackend) Close()                   { f.closed++ }
+func (f *fakeBackend) Logout() error            { f.loggedOut++; return nil }
+func (f *fakeBackend) Send(c int64, t string, reply int64) (string, error) {
+	if reply != 0 {
+		return f.call("send %d %s reply=%d", c, t, reply)
+	}
+	return f.call("send %d %s", c, t)
+}
+func (f *fakeBackend) Edit(id int64, t string) (string, error) { return f.call("edit %d %s", id, t) }
+func (f *fakeBackend) Search(q string, c, before int64, limit int) (string, error) {
+	return f.call("search %q conv=%d before=%d limit=%d", q, c, before, limit)
+}
+func (f *fakeBackend) Mute(c int64, on bool) (string, error) { return f.call("mute %d %v", c, on) }
 func (f *fakeBackend) History(c, b int64, l int) (string, error) {
 	return f.call("history %d before=%d limit=%d", c, b, l)
 }
@@ -126,8 +136,11 @@ func (f *fakeBackend) Typing(c int64) (string, error)    { return f.call("typing
 func (f *fakeBackend) Read(c, id int64) (string, error)  { return f.call("read %d %d", c, id) }
 func (f *fakeBackend) Delete(id int64) (string, error)   { return f.call("delete %d", id) }
 func (f *fakeBackend) MkInvite() (string, error)         { return f.call("mkinvite") }
-func (f *fakeBackend) Upload(c int64, p string) (proto.Message, error) {
+func (f *fakeBackend) Upload(c int64, p string, reply int64) (proto.Message, error) {
 	f.uploads = append(f.uploads, p)
+	if reply != 0 {
+		f.calls = append(f.calls, fmt.Sprintf("upload %d reply=%d", c, reply))
+	}
 	return proto.Message{}, nil
 }
 func (f *fakeBackend) Download(id int64) (string, error) {
@@ -170,6 +183,14 @@ type harness struct {
 	// whose commands do real work (decoding a large image) raise it so they
 	// do not depend on the machine's speed or on the race detector.
 	patience time.Duration
+	// notices are the desktop notifications raised so far ("title | body").
+	notices []string
+}
+
+// notifier stands in for the system's notifications: nothing leaves the test.
+func (hs *harness) notifier(title, body string) tea.Cmd {
+	hs.notices = append(hs.notices, title+" | "+body)
+	return nil
 }
 
 // newMain returns a model already past login, sized w x h, with EvReady
@@ -181,8 +202,9 @@ func newMain(t *testing.T, w, h int, admin bool) *harness {
 	hs := &harness{t: t, fb: &fakeBackend{server: "localhost:8443"}, now: testNow}
 	hs.m = New(Options{
 		Resume: hs.fb, ResumeUser: "eddy",
-		Connect: func(string) Backend { return hs.fb },
-		Now:     func() time.Time { return hs.now },
+		Connect:  func(string) Backend { return hs.fb },
+		Now:      func() time.Time { return hs.now },
+		Notifier: hs.notifier,
 	})
 	hs.m.Init()
 	hs.send(tea.WindowSizeMsg{Width: w, Height: h})
@@ -269,19 +291,23 @@ func (hs *harness) history(conv int64, more bool, msgs ...proto.Message) {
 }
 
 var keyCodes = map[string]tea.KeyPressMsg{
-	"tab":       {Code: tea.KeyTab},
-	"shift+tab": {Code: tea.KeyTab, Mod: tea.ModShift},
-	"enter":     {Code: tea.KeyEnter},
-	"esc":       {Code: tea.KeyEscape},
-	"up":        {Code: tea.KeyUp},
-	"down":      {Code: tea.KeyDown},
-	"left":      {Code: tea.KeyLeft},
-	"right":     {Code: tea.KeyRight},
-	"pgup":      {Code: tea.KeyPgUp},
-	"pgdown":    {Code: tea.KeyPgDown},
-	"f1":        {Code: tea.KeyF1},
-	"backspace": {Code: tea.KeyBackspace},
-	"space":     {Code: tea.KeySpace, Text: " "},
+	"tab":         {Code: tea.KeyTab},
+	"shift+tab":   {Code: tea.KeyTab, Mod: tea.ModShift},
+	"enter":       {Code: tea.KeyEnter},
+	"esc":         {Code: tea.KeyEscape},
+	"up":          {Code: tea.KeyUp},
+	"down":        {Code: tea.KeyDown},
+	"left":        {Code: tea.KeyLeft},
+	"right":       {Code: tea.KeyRight},
+	"pgup":        {Code: tea.KeyPgUp},
+	"pgdown":      {Code: tea.KeyPgDown},
+	"f1":          {Code: tea.KeyF1},
+	"f3":          {Code: tea.KeyF3},
+	"home":        {Code: tea.KeyHome},
+	"end":         {Code: tea.KeyEnd},
+	"shift+enter": {Code: tea.KeyEnter, Mod: tea.ModShift},
+	"backspace":   {Code: tea.KeyBackspace},
+	"space":       {Code: tea.KeySpace, Text: " "},
 }
 
 func keyMsg(name string) tea.KeyPressMsg {
@@ -1078,8 +1104,13 @@ func TestKeyboardOnlyFlow(t *testing.T) {
 
 	// Help and quit.
 	hs.key("f1")
-	if hs.m.dialog == nil || hs.m.dialog.kind != dlgHelp || !strings.Contains(hs.screen(), "Seleccionar texto del terminal") {
+	if hs.m.dialog == nil || hs.m.dialog.kind != dlgHelp || !strings.Contains(hs.screen(), "Cambiar de panel: chats, mensajes, escritura") {
 		t.Fatalf("F1 debía mostrar la ayuda\n%s", hs.screen())
+	}
+	// The list is longer than a small window: the end is reached by scrolling.
+	hs.key("end")
+	if !strings.Contains(hs.screen(), "Seleccionar texto del terminal") {
+		t.Fatalf("el final de la ayuda debía alcanzarse con el teclado\n%s", hs.screen())
 	}
 	hs.key("esc")
 	_, cmd := hs.m.Update(keyMsg("ctrl+q"))

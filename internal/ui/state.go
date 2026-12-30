@@ -168,6 +168,9 @@ func (m *Model) onEvent(ev client.Event) tea.Cmd {
 	case proto.ErrorData:
 		if c := m.convs[req.conv]; c != nil && (req.kind == "history" || req.kind == "mark") {
 			c.loading = false
+			if m.jump != nil && m.jump.conv == c.ID {
+				m.jump = nil // the page a jump was waiting for is not coming
+			}
 		}
 		// Shown where the action happened: in the dialog that asked, or in
 		// the status line.
@@ -181,7 +184,15 @@ func (m *Model) onEvent(ev client.Event) tea.Cmd {
 			m.warn(text)
 		}
 	case proto.Message:
-		m.onMessage(d)
+		if ev.Type == proto.EvEdited {
+			m.onEdited(d)
+		} else {
+			m.onMessage(d)
+		}
+	case proto.ReadEvent:
+		m.onRead(d)
+	case proto.SearchData:
+		m.onSearch(d, ev.Ref)
 	case proto.HistoryData:
 		m.onHistory(d, req)
 	case proto.Conversation:
@@ -321,6 +332,13 @@ func (m *Model) onConvChanged(c *conv, before proto.Conversation, known bool, re
 		} else {
 			m.say("Ya no administras " + m.convLabel(c))
 		}
+	case known && before.Muted != c.Muted:
+		// Our own choice, made here or on another device.
+		if c.Muted {
+			m.say(m.convLabel(c) + " silenciado: no sonará ni avisará")
+		} else {
+			m.say(m.convLabel(c) + " vuelve a sonar y avisar")
+		}
 	}
 	dlg := m.dialog.find(dlgMembers)
 	if dlg == nil || dlg.conv != c.ID {
@@ -373,11 +391,13 @@ func (m *Model) onReady(d proto.ReadyData) {
 	}
 }
 
-func (m *Model) requestHistory(c *conv, before int64) {
+func (m *Model) requestHistory(c *conv, before int64) { m.requestPage(c, before, historyPage) }
+
+func (m *Model) requestPage(c *conv, before int64, limit int) {
 	if c == nil || c.loading || m.backend == nil {
 		return
 	}
-	ref, err := m.backend.History(c.ID, before, historyPage)
+	ref, err := m.backend.History(c.ID, before, limit)
 	if err != nil {
 		return // offline: the next EvReady triggers it again
 	}
@@ -427,6 +447,9 @@ func (m *Model) onHistory(d proto.HistoryData, req pendingReq) {
 		if selID != 0 && c.msgs[i].ID == selID {
 			c.sel = i
 		}
+	}
+	if m.jump != nil && m.jump.conv == c.ID {
+		m.continueJump()
 	}
 }
 
@@ -478,12 +501,75 @@ func (m *Model) onMessage(msg proto.Message) {
 			c.scroll += m.totalLines(c) - before // keep the view still
 		}
 	}
-	if !mine && !(c.ID == m.current && c.scroll == 0 && c.loaded) {
+	// Seen at once only when the user is looking at the bottom of this chat
+	// (markRead then tells the server); otherwise it counts as unread.
+	if !mine && !(m.watching(c) && c.scroll == 0 && c.loaded) {
 		c.Unread++
 	}
 	if !mine {
-		m.ring(c)
+		m.ring(c, msg)
 	}
+}
+
+// onEdited replaces a message whose text changed, wherever it shows: the
+// history, the chat-list preview and the quotes of its answers.
+func (m *Model) onEdited(msg proto.Message) {
+	c := m.convs[msg.Conv]
+	if c == nil {
+		return
+	}
+	if c.Last != nil && c.Last.ID == msg.ID {
+		last := msg
+		c.Last = &last
+	}
+	before := m.totalLines(c)
+	for i := range c.msgs {
+		switch {
+		case c.msgs[i].ID == msg.ID:
+			c.msgs[i] = msg
+		case c.msgs[i].Reply != nil && c.msgs[i].Reply.ID == msg.ID:
+			// The server snapshots quotes on delivery; keep ours current.
+			q := *c.msgs[i].Reply
+			q.Text = cutRunes(strings.Join(strings.Fields(msg.Text), " "), proto.ReplySnippetLen)
+			c.msgs[i].Reply = &q
+		}
+	}
+	if c.scroll > 0 {
+		c.scroll = max(c.scroll+m.totalLines(c)-before, 0) // keep the view still
+	}
+	if m.replyTo != nil && m.replyTo.ID == msg.ID {
+		m.replyTo = &msg
+	}
+}
+
+func cutRunes(s string, n int) string {
+	if r := []rune(s); len(r) > n {
+		return string(r[:n])
+	}
+	return s
+}
+
+// onRead records how far someone has read a conversation. Our own mark,
+// moved from another device, clears the unread count here too.
+func (m *Model) onRead(d proto.ReadEvent) {
+	c := m.convs[d.Conv]
+	if c == nil {
+		return
+	}
+	if d.User == m.me.ID {
+		c.readSent = max(c.readSent, d.Msg)
+		if c.Last == nil || d.Msg >= c.Last.ID {
+			c.Unread = 0
+		}
+		return
+	}
+	for i := range c.Reads {
+		if c.Reads[i].User == d.User {
+			c.Reads[i].Msg = max(c.Reads[i].Msg, d.Msg)
+			return
+		}
+	}
+	c.Reads = append(c.Reads, proto.ReadMark{User: d.User, Msg: d.Msg})
 }
 
 func (m *Model) onDeleted(d proto.DeletedData) {
@@ -502,6 +588,18 @@ func (m *Model) onDeleted(d proto.DeletedData) {
 			}
 		}
 	}()
+	if m.replyTo != nil && m.replyTo.ID == d.Msg {
+		m.replyTo = nil
+	}
+	if m.editing != nil && m.editing.ID == d.Msg {
+		m.cancelCompose()
+	}
+	for i := range c.msgs {
+		// Answers to the deleted message keep their place, without the quote.
+		if q := c.msgs[i].Reply; q != nil && q.ID == d.Msg {
+			c.msgs[i].Reply = &proto.Reply{ID: q.ID, Gone: true}
+		}
+	}
 	for i, msg := range c.msgs {
 		if msg.ID != d.Msg {
 			continue
@@ -552,10 +650,12 @@ func (m *Model) sendRead(c *conv, id int64) {
 }
 
 // markRead tells the server the newest message of the open conversation was
-// seen, as long as the user is actually looking at the bottom of it.
+// seen, as long as the user is actually looking at the bottom of it: the
+// terminal window must have the focus, because other people's ✓✓ depend on
+// this mark.
 func (m *Model) markRead() {
 	c := m.cur()
-	if c == nil || !c.loaded || c.scroll > 0 || m.conn != connOnline || m.w == 0 {
+	if c == nil || !c.loaded || c.scroll > 0 || m.conn != connOnline || m.w == 0 || m.blurred {
 		return
 	}
 	c.Unread = 0

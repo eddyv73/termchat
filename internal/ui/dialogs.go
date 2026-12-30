@@ -270,7 +270,7 @@ func (m *Model) invite(d *dialog, conv, user int64) {
 
 func filesDialog(m *Model, c *conv) *dialog {
 	d := &dialog{kind: dlgFiles, title: "Archivos de " + m.convLabel(c), conv: c.ID, hasList: true,
-		listTitle: "Enter o clic para descargar a ~/Downloads/termchat",
+		listTitle: "Enter o clic: ver la imagen, o descargar a ~/Downloads/termchat",
 		emptyText: "No hay archivos en los mensajes cargados.",
 		buttons:   []dlgButton{{label: "cerrar", act: closeDialog}}}
 	for i := len(c.msgs) - 1; i >= 0; i-- {
@@ -278,9 +278,9 @@ func filesDialog(m *Model, c *conv) *dialog {
 		if msg.File == nil {
 			continue
 		}
-		d.items = append(d.items, dlgItem{id: msg.ID, label: "▤ " + clean(msg.File.Name, false),
+		d.items = append(d.items, dlgItem{id: msg.ID, label: fileMark(msg.File.Name) + " " + clean(msg.File.Name, false),
 			hint: client.HumanSize(msg.File.Size) + " · " + clean(msg.FromName, false),
-			act:  func(m *Model) tea.Cmd { return m.download(msg) }})
+			act:  func(m *Model) tea.Cmd { return m.openFileFrom(msg) }})
 	}
 	if c.more {
 		d.text = []string{"Solo se listan los mensajes ya cargados; sube en el historial para ver más."}
@@ -335,7 +335,7 @@ func helpDialog(version string) *dialog {
 	if version == "" {
 		version = "dev"
 	}
-	d := &dialog{kind: dlgHelp, title: "Atajos de teclado", hasList: true,
+	d := &dialog{kind: dlgHelp, title: "Atajos de teclado", hasList: true, wide: true,
 		text:    []string{"termchat " + clean(version, false)},
 		buttons: []dlgButton{{label: "cerrar", act: closeDialog}}}
 	for _, kv := range Shortcuts {
@@ -349,14 +349,19 @@ var Shortcuts = [][2]string{
 	{"tab / shift+tab", "Cambiar de panel: chats, mensajes, escritura"},
 	{"↑ ↓", "Moverse por los chats o los mensajes"},
 	{"enter", "Enviar, abrir, aceptar; en un archivo: ver o descargar"},
+	{"alt+enter / ctrl+j", "Salto de línea al escribir (o shift+enter, si el terminal lo informa)"},
 	{"ctrl+x  (o m)", "Menú contextual del elemento elegido"},
-	{"esc", "Cerrar menú o panel; volver a escribir"},
+	{"esc", "Cerrar menú o panel; cancelar respuesta o edición; volver a escribir"},
+	{"r / e / o", "Mensaje elegido: responder, editar (si es tuyo), ir al original"},
+	{"ctrl+e", "Editar tu último mensaje"},
+	{"ctrl+f", "Buscar mensajes (ctrl+t: este chat o todos)"},
+	{"f3  (o s en la lista)", "Silenciar el chat o quitarle el silencio"},
 	{"ctrl+n", "Nuevo grupo o mensaje directo"},
 	{"ctrl+o", "Adjuntar un archivo"},
 	{"ctrl+g", "Miembros del chat; administrar el grupo"},
 	{"ctrl+l", "Archivos del chat"},
-	{"f2", "Encender o apagar el sonido de mensajes nuevos"},
-	{"ctrl+s", "Menú de sesión: contraseña, sesiones, usuarios"},
+	{"f2", "Encender o apagar el sonido y los avisos de mensajes nuevos"},
+	{"ctrl+s", "Menú de sesión: contraseña, sesiones, usuarios, notificaciones"},
 	{"alt+↑ / alt+↓", "Chat anterior o siguiente"},
 	{"pgup / pgdn", "Desplazar el historial"},
 	{"c", "Copiar el mensaje elegido"},

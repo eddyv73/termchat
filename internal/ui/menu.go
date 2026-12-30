@@ -100,6 +100,13 @@ func (m *Model) renderMenu(lines []string) {
 // ---- The menus ----
 
 func (m *Model) openAppMenu(x, y int) {
+	notify := "Activar notificaciones de escritorio"
+	switch {
+	case m.opts.NotifyLocked:
+		notify = "Notificaciones: apagadas por TERMCHAT_NOTIFY"
+	case m.notifyOn:
+		notify = "Desactivar notificaciones de escritorio"
+	}
 	items := []menuItem{
 		{label: "Cambiar contraseña", act: (*Model).showPassword},
 		{label: "Sesiones abiertas", act: (*Model).showSessions},
@@ -111,6 +118,8 @@ func (m *Model) openAppMenu(x, y int) {
 		)
 	}
 	items = append(items,
+		menuItem{label: "Buscar mensajes…", act: func(m *Model) tea.Cmd { return m.showSearch(m.current) }},
+		menuItem{label: notify, act: (*Model).toggleNotify},
 		menuItem{label: "Atajos de teclado", act: func(m *Model) tea.Cmd { m.dialog = helpDialog(m.opts.Version); return nil }},
 		menuItem{label: "Cerrar sesión", act: func(m *Model) tea.Cmd { return m.toLogin("") }},
 		menuItem{label: "Salir de termchat", act: func(m *Model) tea.Cmd { m.quit = true; return nil }},
@@ -124,7 +133,13 @@ func (m *Model) canDelete(msg proto.Message) bool {
 
 func (m *Model) openMessageMenu(c *conv, i, x, y int) {
 	msg := c.msgs[i]
-	var items []menuItem
+	items := []menuItem{{label: "Responder", act: func(m *Model) tea.Cmd { return m.startReply(msg) }}}
+	if m.canEdit(msg) {
+		items = append(items, menuItem{label: "Editar", act: func(m *Model) tea.Cmd { return m.startEdit(msg) }})
+	}
+	if msg.Reply != nil && !msg.Reply.Gone {
+		items = append(items, menuItem{label: "Ir al mensaje original", act: func(m *Model) tea.Cmd { return m.jumpToQuoted(msg) }})
+	}
 	if msg.File != nil {
 		if isImageName(msg.File.Name) {
 			items = append(items, menuItem{label: "Ver imagen", act: func(m *Model) tea.Cmd { return m.viewImage(msg) }})
@@ -165,9 +180,15 @@ func (m *Model) openConvMenu(id int64, x, y int) {
 	if id != m.current {
 		items = append(items, menuItem{label: "Abrir", act: func(m *Model) tea.Cmd { return m.openConv(id) }})
 	}
+	mute := "Silenciar"
+	if c.Muted {
+		mute = "Quitar silencio"
+	}
 	items = append(items,
 		menuItem{label: "Marcar como leída", act: func(m *Model) tea.Cmd { m.markConvRead(id); return nil }},
 		menuItem{label: "Ver miembros", act: func(m *Model) tea.Cmd { return m.showMembers(id) }},
+		menuItem{label: mute, act: func(m *Model) tea.Cmd { return m.toggleMute(id) }},
+		menuItem{label: "Buscar en este chat…", act: func(m *Model) tea.Cmd { return m.showSearch(id) }},
 	)
 	switch {
 	case c.Kind == proto.KindGroup:

@@ -88,7 +88,7 @@ func TestAgainstRealServer(t *testing.T) {
 	}
 
 	// Text both ways in #general.
-	ref, err := eddy.Send(gen, "hola ana")
+	ref, err := eddy.Send(gen, "hola ana", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,7 +119,7 @@ func TestAgainstRealServer(t *testing.T) {
 	if dm.Kind != proto.KindDM || dm.Peer != readyE.Me.ID {
 		t.Fatalf("directo inesperado: %+v", dm)
 	}
-	ana.Send(dm.ID, "en privado")
+	ana.Send(dm.ID, "en privado", 0)
 	for {
 		m := next(t, chE, proto.EvMessage).Data.(proto.Message)
 		if m.Conv == dm.ID {
@@ -159,7 +159,7 @@ func TestAgainstRealServer(t *testing.T) {
 	if err := os.WriteFile(src, content, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	up, err := eddy.UploadFile(ctxT(t), grp.ID, src)
+	up, err := eddy.UploadFile(ctxT(t), grp.ID, src, 0)
 	if err != nil {
 		t.Fatalf("subida: %v", err)
 	}
@@ -228,6 +228,186 @@ func TestAgainstRealServer(t *testing.T) {
 			}
 			break
 		}
+	}
+
+	// ---- Replies, edits, read marks, search and mute ----
+
+	// waitFor reads events until pred accepts one.
+	waitFor := func(who string, ch <-chan Event, pred func(Event) bool) Event {
+		t.Helper()
+		timeout := time.After(15 * time.Second)
+		for {
+			select {
+			case ev := <-ch:
+				if pred(ev) {
+					return ev
+				}
+			case <-timeout:
+				t.Fatalf("%s: timeout esperando un evento", who)
+			}
+		}
+	}
+	answer := func(who string, ch <-chan Event, ref string, err error) Event {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("%s: no se pudo enviar: %v", who, err)
+		}
+		return waitFor(who, ch, func(ev Event) bool { return ev.Ref == ref })
+	}
+	failed := func(what string, ev Event, codes ...string) {
+		t.Helper()
+		e, ok := ev.Data.(proto.ErrorData)
+		if !ok || ev.Type != proto.EvError {
+			t.Fatalf("%s: se esperaba un error, llegó %+v", what, ev)
+		}
+		for _, c := range codes {
+			if e.Code == c {
+				return
+			}
+		}
+		t.Fatalf("%s: código de error inesperado: %+v", what, e)
+	}
+	eddyUser, anaUser := readyE.Me.ID, readyA.Me.ID
+
+	// Multi-line text survives; ana answers it and both sides get the quote.
+	ref, err = eddy.Send(grp.ID, "  ¿Quién trae el café?\nsegunda línea  ", 0)
+	orig, ok := answer("eddy", chE, ref, err).Data.(proto.Message)
+	if !ok || orig.Text != "¿Quién trae el café?\nsegunda línea" || orig.Reply != nil || orig.Edited != 0 {
+		t.Fatalf("mensaje de varias líneas inesperado: %+v", orig)
+	}
+	waitFor("ana", chA, func(ev Event) bool {
+		m, ok := ev.Data.(proto.Message)
+		return ok && ev.Type == proto.EvMessage && m.ID == orig.ID
+	})
+	ref, err = ana.Send(grp.ID, "yo lo llevo", orig.ID)
+	ans, ok := answer("ana", chA, ref, err).Data.(proto.Message)
+	if !ok || ans.Reply == nil || ans.Reply.ID != orig.ID || ans.Reply.From != eddyUser || ans.Reply.FromName != "eddy" ||
+		ans.Reply.Gone || ans.Reply.File || ans.Reply.Text == "" {
+		t.Fatalf("la respuesta debía traer la cita del original: %+v (reply %+v)", ans, ans.Reply)
+	}
+	seen := waitFor("eddy", chE, func(ev Event) bool {
+		m, ok := ev.Data.(proto.Message)
+		return ok && ev.Type == proto.EvMessage && m.ID == ans.ID
+	}).Data.(proto.Message)
+	if seen.Reply == nil || seen.Reply.ID != orig.ID {
+		t.Fatalf("eddy debía recibir la respuesta con su cita: %+v", seen)
+	}
+	// Only messages of the same conversation can be answered.
+	ref, err = ana.Send(gen, "cruzado", orig.ID)
+	failed("respuesta a un mensaje de otro chat", answer("ana", chA, ref, err), proto.ErrNotFound)
+	// A file can be the answer.
+	upReply, err := ana.UploadFile(ctxT(t), grp.ID, src, orig.ID)
+	if err != nil || upReply.File == nil || upReply.Reply == nil || upReply.Reply.ID != orig.ID {
+		t.Fatalf("subida como respuesta: %+v %v", upReply, err)
+	}
+
+	// Edit: only the author, only text; everyone gets EvEdited.
+	ref, err = eddy.Edit(ans.ID, "no es mío")
+	failed("editar un mensaje ajeno", answer("eddy", chE, ref, err), proto.ErrForbidden)
+	ref, err = ana.Edit(upReply.ID, "un archivo no se edita")
+	failed("editar un mensaje de archivo", answer("ana", chA, ref, err), proto.ErrForbidden, proto.ErrBadRequest)
+	ref, err = ana.Edit(ans.ID, "yo llevo el café\ny el pan")
+	evEd := answer("ana", chA, ref, err)
+	edited, ok := evEd.Data.(proto.Message)
+	if !ok || evEd.Type != proto.EvEdited || edited.ID != ans.ID || edited.Text != "yo llevo el café\ny el pan" || edited.Edited == 0 ||
+		edited.Reply == nil || edited.Reply.ID != orig.ID {
+		t.Fatalf("edición inesperada: %+v", evEd)
+	}
+	waitFor("eddy", chE, func(ev Event) bool {
+		m, ok := ev.Data.(proto.Message)
+		return ok && ev.Type == proto.EvEdited && m.ID == ans.ID && m.Text == edited.Text && m.Edited != 0
+	})
+
+	// Read marks: eddy reads the group, ana is told; the mark shows up in
+	// the conversation ana gets next.
+	if _, err := eddy.Read(grp.ID, upReply.ID); err != nil {
+		t.Fatal(err)
+	}
+	waitFor("ana", chA, func(ev Event) bool {
+		r, ok := ev.Data.(proto.ReadEvent)
+		return ok && ev.Type == proto.EvRead && r.Conv == grp.ID && r.User == eddyUser && r.Msg == upReply.ID
+	})
+
+	// Mute: the user's own setting, answered with the conversation.
+	ref, err = ana.Mute(grp.ID, true)
+	mutedConv, ok := answer("ana", chA, ref, err).Data.(proto.Conversation)
+	if !ok || mutedConv.ID != grp.ID || !mutedConv.Muted {
+		t.Fatalf("conv tras silenciar: %+v", mutedConv)
+	}
+	readByEddy := false
+	for _, r := range mutedConv.Reads {
+		if r.User == anaUser {
+			t.Fatalf("Reads no debe traer la marca propia: %+v", mutedConv.Reads)
+		}
+		readByEddy = readByEddy || (r.User == eddyUser && r.Msg >= upReply.ID)
+	}
+	if !readByEddy {
+		t.Fatalf("la conversación debía traer la marca de lectura de eddy: %+v", mutedConv.Reads)
+	}
+	ref, err = ana.Mute(grp.ID, false)
+	if cv, ok := answer("ana", chA, ref, err).Data.(proto.Conversation); !ok || cv.Muted {
+		t.Fatalf("conv tras quitar el silencio: %+v", cv)
+	}
+
+	// Search: case and accents are ignored, newest first, paged with Next.
+	ref, err = eddy.Search("CAFE", grp.ID, 0, 10)
+	found, ok := answer("eddy", chE, ref, err).Data.(proto.SearchData)
+	if !ok || len(found.Messages) != 2 || found.Messages[0].ID != ans.ID || found.Messages[1].ID != orig.ID {
+		t.Fatalf("búsqueda en el grupo: %+v", found)
+	}
+	if found.Messages[0].Text != edited.Text || found.Messages[0].Edited == 0 {
+		t.Fatalf("la búsqueda devuelve el texto editado: %+v", found.Messages[0])
+	}
+	// A file is found by its name, in every conversation of the user.
+	ref, err = eddy.Search("notas del", 0, 0, 10)
+	if sd, ok := answer("eddy", chE, ref, err).Data.(proto.SearchData); !ok || len(sd.Messages) < 2 || sd.Messages[0].File == nil || sd.Messages[0].ID != upReply.ID {
+		t.Fatalf("búsqueda por nombre de archivo: %+v", sd)
+	}
+	// One result per page: the rest comes with Before = Next.
+	ref, err = eddy.Search("café", 0, 0, 1)
+	page, ok := answer("eddy", chE, ref, err).Data.(proto.SearchData)
+	if !ok || len(page.Messages) != 1 || page.Messages[0].ID != ans.ID || !page.More || page.Next == 0 {
+		t.Fatalf("primera página de la búsqueda: %+v", page)
+	}
+	for rounds := 0; ; rounds++ {
+		if rounds > 20 || !page.More {
+			t.Fatalf("la búsqueda paginada no llegó al mensaje original: %+v", page)
+		}
+		ref, err = eddy.Search("café", 0, page.Next, 1)
+		page = answer("eddy", chE, ref, err).Data.(proto.SearchData)
+		if len(page.Messages) == 1 && page.Messages[0].ID == orig.ID {
+			break
+		}
+	}
+	ref, err = eddy.Search("x", 0, 0, 10)
+	failed("búsqueda demasiado corta", answer("eddy", chE, ref, err), proto.ErrBadRequest)
+	// Not in conversations the user does not belong to.
+	ref, err = ana.Search("café", dm.ID+100000, 0, 10)
+	if ev := answer("ana", chA, ref, err); ev.Type != proto.EvError {
+		if sd, _ := ev.Data.(proto.SearchData); len(sd.Messages) != 0 {
+			t.Fatalf("búsqueda en un chat ajeno: %+v", sd)
+		}
+	}
+
+	// A deleted original leaves the answer with a quote marked as gone.
+	ref, err = eddy.Delete(orig.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor("ana", chA, func(ev Event) bool {
+		d, ok := ev.Data.(proto.DeletedData)
+		return ok && d.Msg == orig.ID
+	})
+	ref, err = ana.History(grp.ID, 0, 50)
+	hist := answer("ana", chA, ref, err).Data.(proto.HistoryData)
+	goneSeen := false
+	for _, m := range hist.Messages {
+		if m.ID == ans.ID {
+			goneSeen = m.Reply != nil && m.Reply.ID == orig.ID && m.Reply.Gone && m.Reply.Text == "" && m.Edited != 0
+		}
+	}
+	if !goneSeen {
+		t.Fatalf("la respuesta a un mensaje borrado debía traer la cita marcada como eliminada: %+v", hist.Messages)
 	}
 
 	// Presence: ana leaves, eddy is told.
@@ -405,7 +585,7 @@ func TestAgainstRealServer(t *testing.T) {
 		if time.Now().After(deadline) {
 			t.Fatal("la conexión de eddy no siguió funcionando tras cambiar la contraseña")
 		}
-		ref, err := eddy.Send(gen, "sigo aquí")
+		ref, err := eddy.Send(gen, "sigo aquí", 0)
 		if err != nil {
 			time.Sleep(50 * time.Millisecond)
 			continue

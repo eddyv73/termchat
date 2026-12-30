@@ -6,6 +6,7 @@ import (
 
 	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 
 	"github.com/eddyv73/termchat/internal/proto"
 )
@@ -31,6 +32,7 @@ const (
 	dlgUsers
 	dlgTempPassword
 	dlgRename
+	dlgSearch
 )
 
 type dlgFocus int
@@ -49,6 +51,9 @@ type dlgItem struct {
 	checked bool
 	dim     bool                   // shown faded (a disabled account)
 	act     func(m *Model) tea.Cmd // optional: what Enter/click does on this item
+	// rich, when set, draws the label itself in exactly w cells over st
+	// (search results highlight their match).
+	rich func(w int, st lipgloss.Style) string
 }
 
 type dlgButton struct {
@@ -80,6 +85,8 @@ type dialog struct {
 	// sticky dialogs ignore clicks outside them; locked ones cannot be
 	// dismissed at all (only their buttons act).
 	sticky, locked bool
+	// wide dialogs use more of a large window (search results).
+	wide bool
 
 	hasInput   bool
 	input      textinput.Model
@@ -107,7 +114,10 @@ type dialog struct {
 	focus   dlgFocus
 	// hotkeys act anywhere in the dialog except while typing in its input.
 	hotkeys map[string]func(m *Model) tea.Cmd
-	img     *imageView // image preview popup
+	// keys act anywhere in the dialog, also while typing.
+	keys   map[string]func(m *Model) tea.Cmd
+	img    *imageView   // image preview popup
+	search *searchState // search dialog
 
 	onSubmit func(m *Model, d *dialog) tea.Cmd               // Enter in the input
 	onPick   func(m *Model, d *dialog, it dlgItem) tea.Cmd   // Enter/click on an item
@@ -324,6 +334,9 @@ func (m *Model) dialogKey(msg tea.KeyPressMsg) tea.Cmd {
 	case "shift+tab":
 		return d.cycle(-1)
 	}
+	if act := d.keys[key]; act != nil {
+		return act(m)
+	}
 	if act := d.hotkeys[key]; act != nil && d.focus != dfInput {
 		return act(m)
 	}
@@ -452,6 +465,9 @@ func (m *Model) renderDialog(lines []string) {
 		maxW = m.w - 2
 	}
 	dw := min(maxW, 62)
+	if d.wide {
+		dw = min(maxW, 96)
+	}
 	var pic []string
 	if d.img != nil {
 		dw, pic = m.imageRows(d, maxW)
@@ -631,10 +647,17 @@ func (d *dialog) itemRow(i, iw int) string {
 	if it.hint != "" {
 		hint = " " + it.hint + " "
 	}
+	if it.rich != nil && width(hint) > iw/2 {
+		hint = " " + trunc(it.hint, max(iw/2-2, 1)) + " " // the text matters more
+	}
 	labelW := iw - width(lead) - width(dot) - width(hint)
 	if labelW < 4 {
 		hint = ""
 		labelW = iw - width(lead) - width(dot)
 	}
-	return st.Render(lead) + dot + stL.Render(fit(trunc(it.label, labelW), labelW)) + stD.Render(hint)
+	label := stL.Render(fit(trunc(it.label, labelW), labelW))
+	if it.rich != nil {
+		label = it.rich(labelW, stL)
+	}
+	return st.Render(lead) + dot + label + stD.Render(hint)
 }

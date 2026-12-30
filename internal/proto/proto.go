@@ -9,7 +9,7 @@
 //
 //	POST /api/register   RegisterReq -> AuthResp
 //	POST /api/login      LoginReq    -> AuthResp
-//	POST /api/files?conv=<id>&name=<filename>
+//	POST /api/files?conv=<id>&name=<filename>[&reply_to=<msgID>]
 //	     Authorization: Bearer <token>; body = raw file bytes.
 //	     Stores the file and posts a Message carrying it into the
 //	     conversation (members get an EvMessage). Response: Message.
@@ -48,6 +48,24 @@
 // the longest-standing member becomes admin. In channels (KindChannel) the
 // server admins act as group admins; GeneralChannel cannot be renamed and
 // nobody can be kicked from it. DMs have no admins.
+//
+// # Messages
+//
+// Text may span several lines: "\n" is kept, every other control character
+// is dropped by the server, and leading/trailing whitespace is trimmed.
+//
+// A message can answer an earlier one of the same conversation
+// (SendData.ReplyTo); the server attaches a Reply snapshot each time it
+// delivers the message. Only the author can edit a message, only its text,
+// and file messages cannot be edited; every member gets EvEdited.
+//
+// # Read marks
+//
+// Each member has a read mark per conversation: the newest message ID they
+// have read. CmdRead moves it forward (never back) and the other members
+// get EvRead. Conversation.Reads carries the marks of the other members, so
+// a client can show a message of its own as read once every other member's
+// mark has reached it.
 package proto
 
 import "encoding/json"
@@ -116,6 +134,18 @@ type Conversation struct {
 	// Admin says whether the receiving user may manage this conversation
 	// (see Roles in the package comment).
 	Admin bool `json:"admin,omitempty"`
+	// Muted is the receiving user's own setting (CmdMute): a muted
+	// conversation still counts unread messages but must not ring or notify.
+	Muted bool `json:"muted,omitempty"`
+	// Reads holds the read mark of every other member (never the receiving
+	// user's own). Set only for members. Kept current from EvRead.
+	Reads []ReadMark `json:"reads,omitempty"`
+}
+
+// ReadMark says that User has read everything up to and including Msg.
+type ReadMark struct {
+	User int64 `json:"user"`
+	Msg  int64 `json:"msg"` // 0 = nothing read yet
 }
 
 type File struct {
@@ -132,7 +162,29 @@ type Message struct {
 	Text     string `json:"text,omitempty"`
 	File     *File  `json:"file,omitempty"`
 	At       int64  `json:"at"` // unix milliseconds
+	// Edited is when the text was last changed (unix milliseconds); 0 if
+	// never.
+	Edited int64 `json:"edited,omitempty"`
+	// Reply is set when the message answers another one.
+	Reply *Reply `json:"reply,omitempty"`
 }
+
+// Reply is a snapshot of the message being answered, taken when the answer
+// is delivered (so it reflects later edits of the original).
+type Reply struct {
+	ID       int64  `json:"id"`
+	From     int64  `json:"from,omitempty"`
+	FromName string `json:"from_name,omitempty"`
+	// Text is the original text cut to ReplySnippetLen runes, or the file
+	// name for a file message.
+	Text string `json:"text,omitempty"`
+	File bool   `json:"file,omitempty"` // the original is a file message
+	// Gone is set when the original was deleted; only ID is set then.
+	Gone bool `json:"gone,omitempty"`
+}
+
+// ReplySnippetLen is the longest Reply.Text, in runes.
+const ReplySnippetLen = 140
 
 // ---- HTTP payloads ----
 
@@ -177,6 +229,9 @@ const (
 	CmdRead     = "read"     // ReadData      -> (no reply) sets the read mark
 	CmdDelete   = "delete"   // MsgRef        -> EvDeleted to all members (author or admin)
 	CmdMkInvite = "mkinvite" // (no payload)  -> EvInviteCode (admin only)
+	CmdEdit     = "edit"     // EditData      -> EvEdited to all members (author only, text messages)
+	CmdSearch   = "search"   // SearchReq     -> EvSearch
+	CmdMute     = "mute"     // MuteData      -> EvConv to every session of the sender
 
 	// Sessions (any user, own sessions only).
 	CmdSessions = "sessions" // (no payload)  -> EvSessions
@@ -195,7 +250,29 @@ const (
 
 type SendData struct {
 	Conv int64  `json:"conv"`
-	Text string `json:"text"` // 1-4000 chars after trimming
+	Text string `json:"text"` // 1-4000 chars after trimming; may contain "\n"
+	// ReplyTo is the ID of a message of the same conversation being
+	// answered; 0 for none. ErrNotFound if it does not exist there.
+	ReplyTo int64 `json:"reply_to,omitempty"`
+}
+
+type EditData struct {
+	Msg  int64  `json:"msg"`
+	Text string `json:"text"` // same rules as SendData.Text
+}
+
+// SearchReq looks for messages whose text or file name contains Query,
+// ignoring case and accents, in conversations the sender belongs to.
+type SearchReq struct {
+	Query  string `json:"query"`            // 2-100 chars after trimming
+	Conv   int64  `json:"conv,omitempty"`   // 0 = every conversation of the sender
+	Before int64  `json:"before,omitempty"` // message ID; 0 = start from the newest
+	Limit  int    `json:"limit,omitempty"`  // default 30, max 100
+}
+
+type MuteData struct {
+	Conv int64 `json:"conv"`
+	On   bool  `json:"on"`
 }
 
 type HistoryReq struct {
@@ -273,6 +350,9 @@ const (
 	EvInviteCode   = "invite_code"   // InviteCodeData
 	EvSessions     = "sessions"      // SessionsData
 	EvTempPassword = "temp_password" // TempPasswordData
+	EvEdited       = "edited"        // Message: the full message after an edit
+	EvRead         = "read"          // ReadEvent: another member moved their read mark
+	EvSearch       = "search"        // SearchData
 )
 
 type ReadyData struct {
@@ -332,6 +412,25 @@ type TypingData struct {
 type DeletedData struct {
 	Conv int64 `json:"conv"`
 	Msg  int64 `json:"msg"`
+}
+
+// ReadEvent is sent to the other members of Conv, and to the reader's other
+// sessions, when a read mark moves forward.
+type ReadEvent struct {
+	Conv int64 `json:"conv"`
+	User int64 `json:"user"`
+	Msg  int64 `json:"msg"`
+}
+
+type SearchData struct {
+	Query    string    `json:"query"`
+	Conv     int64     `json:"conv,omitempty"`
+	Messages []Message `json:"messages"` // newest first
+	// More says older matches may exist: ask again with Before set to
+	// Next. Next can be lower than the last match's ID, because the server
+	// scans a bounded number of messages per request.
+	More bool  `json:"more"`
+	Next int64 `json:"next,omitempty"`
 }
 
 type InviteCodeData struct {

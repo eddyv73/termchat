@@ -9,8 +9,13 @@ con una interfaz de terminal que se usa con mouse o con teclado.
 ## Qué hace
 
 - Grupos y mensajes directos, con historial, no leídos y presencia.
-- Envío de archivos; las imágenes PNG, JPG y GIF se pueden ver en un popup
-  dibujado con caracteres de bloque.
+- Mensajes de varias líneas, responder citando, editar los propios y marcas de
+  lectura (`✓` enviado, `✓✓` leído por todos).
+- Búsqueda en un chat o en todos, sin distinguir mayúsculas ni acentos.
+- Envío de archivos; las imágenes PNG, JPG, GIF, WebP y BMP se pueden ver en un
+  popup dibujado con caracteres de bloque.
+- Campana y notificación de escritorio al llegar mensajes; se silencia todo
+  (`F2`) o un chat concreto (`F3`).
 - Mouse: clic, clic derecho con menú contextual y rueda. Todo tiene atajo de teclado.
 - TLS 1.3 en tránsito; texto de mensajes y archivos cifrados en disco
   (XChaCha20-Poly1305); contraseñas con argon2id.
@@ -60,6 +65,24 @@ bin/termchat -server localhost:8443
 - El primer usuario que se registra es administrador. Los demás necesitan un
   código de invitación, salvo que el servidor corra con `-open`.
 - Respalda `data/master.key`: sin ella los mensajes guardados no se pueden leer.
+
+Atajos principales (`F1` los muestra todos):
+
+| Tecla | Acción |
+|---|---|
+| `enter` | enviar |
+| `alt+enter`, `ctrl+j` | salto de línea |
+| `r` / `e` / `o` sobre un mensaje | responder / editar / ir al mensaje citado |
+| `ctrl+e` | editar tu último mensaje |
+| `ctrl+f` | buscar |
+| `ctrl+n` | nuevo grupo o mensaje directo |
+| `ctrl+o` | adjuntar archivo |
+| `ctrl+g` | miembros y administración del grupo |
+| `ctrl+s` | sesión, contraseña, usuarios y ajustes |
+| `F2` / `F3` | silenciar todo / silenciar este chat |
+
+Las notificaciones de escritorio se apagan desde `ctrl+s` o con
+`TERMCHAT_NOTIFY=0`.
 
 Para probar con varios usuarios en la misma máquina, contra un servidor local
 con `-open`:

@@ -20,6 +20,8 @@ type geom struct {
 	mainX, mainW       int
 	bodyY, bodyH       int // rows between the top bar and the help line
 	msgY, msgH         int
+	barY, barH         int // the "respondiendo / editando" row above the input
+	inY, inH           int // the message input, one row per visible line
 }
 
 const (
@@ -27,6 +29,9 @@ const (
 	minH      = 8
 	sideMinW  = 60 // below this width the sidebar and the chat take turns
 	btnFiles  = "[archivos]"
+	btnSearch = "[buscar]"
+	btnCancel = "[x]"
+	markMuted = "ø" // in front of the time of a muted chat
 	btnAttach = "[adjuntar]"
 	btnNew    = "[+ nuevo]"
 	btnSide   = "[≡]"
@@ -52,9 +57,43 @@ func (m *Model) geom() geom {
 		g.showMain = true
 		g.mainW = m.w
 	}
-	g.msgY, g.msgH = g.bodyY+2, g.bodyH-5
+	// Below the messages: the status line, a rule, the composing bar when
+	// answering or editing, and the input, which grows with its text. The
+	// messages always keep at least one row.
+	room := g.bodyH - 5
+	if m.composing() && room >= 2 {
+		g.barH = 1
+		room--
+	}
+	g.inH = m.layoutInput(m.paneW(g), min(max(room, 1), maxInputRows))
+	g.msgY, g.msgH = g.bodyY+2, g.bodyH-4-g.barH-g.inH
+	g.barY = g.msgY + g.msgH + 2
+	g.inY = g.barY + g.barH
 	return g
 }
+
+// inputW is the width of the message input in a pane w cells wide.
+func inputW(w int) int {
+	inW := w - 1
+	if w >= 34 {
+		inW -= width(btnAttach) + 2
+	}
+	return inW
+}
+
+// layoutInput sizes the message input for a pane w cells wide and at most
+// maxH rows tall, and returns how many rows it takes.
+func (m *Model) layoutInput(w, maxH int) int {
+	// One cell is kept free for the cursor at the end of a full line.
+	if tw := max(inputW(w)-1, 3); m.inW != tw || m.input.MaxHeight != maxH {
+		m.inW, m.input.MaxHeight = tw, maxH
+		m.input.SetWidth(tw)
+	}
+	return min(max(m.input.Height(), 1), maxH)
+}
+
+// composing reports whether a message is being answered or edited.
+func (m *Model) composing() bool { return m.replyTo != nil || m.editing != nil }
 
 // View implements tea.Model.
 func (m *Model) View() tea.View {
@@ -175,14 +214,17 @@ func (m *Model) helpText() string {
 	case m.dialog != nil:
 		return "tab cambiar · ↑↓ mover · enter aceptar · esc cerrar"
 	}
-	common := "ctrl+x menú · ctrl+n nuevo · f1 ayuda · ctrl+o adjuntar · ctrl+g miembros · ctrl+c salir · " + sel
+	common := "ctrl+x menú · ctrl+n nuevo · f1 ayuda · ctrl+f buscar · ctrl+o adjuntar · ctrl+g miembros · ctrl+c salir · " + sel
 	switch m.focus {
 	case focusSidebar:
-		return "↑↓ chat · enter abrir · m menú · tab panel · " + common
+		return "↑↓ chat · enter abrir · m menú · s silenciar · tab panel · " + common
 	case focusMessages:
-		return "↑↓ mensaje · enter menú/ver/descargar · c copiar · tab panel · " + common
+		return "↑↓ mensaje · enter menú/ver · r responder · e editar · c copiar · tab panel · " + common
 	}
-	return "enter enviar · tab panel · " + common
+	if m.composing() {
+		return "enter enviar · esc cancelar · alt+enter línea · tab panel · " + common
+	}
+	return "enter enviar · alt+enter línea · tab panel · " + common
 }
 
 // sideItem is one entry of the chat list: a one-row section header or a
@@ -343,7 +385,7 @@ func (m *Model) preview(c *conv) string {
 	if last == nil {
 		return "Sin mensajes todavía"
 	}
-	text := strings.Join(strings.Fields(clean(last.Text, false)), " ")
+	text := flat(last.Text)
 	if last.File != nil {
 		text = fileMark(last.File.Name) + " " + clean(last.File.Name, false)
 	}
@@ -369,13 +411,24 @@ func (m *Model) chatRow(c *conv, w int) (string, string) {
 	} else if c.Unread > 0 {
 		badge = strconv.Itoa(c.Unread)
 	}
-	// " m name… hh:mm " and "   preview… [n] ".
+	// " m name… [ø] hh:mm " and "   preview… [n] ".
+	muted := ""
+	if c.Muted {
+		muted = markMuted
+	}
 	nameW := w - 4
 	if stamp != "" {
 		nameW -= width(stamp) + 1
 	}
-	if nameW < 4 { // too narrow for both: the name wins
-		stamp, nameW = "", w-4
+	if muted != "" {
+		nameW -= width(muted) + 1
+	}
+	if nameW < 4 && stamp != "" { // too narrow for all: the time goes first
+		nameW += width(stamp) + 1
+		stamp = ""
+	}
+	if nameW < 4 && muted != "" {
+		muted, nameW = "", w-4
 	}
 	prevW := w - 4
 	if badge != "" {
@@ -396,6 +449,9 @@ func (m *Model) chatRow(c *conv, w int) (string, string) {
 	}
 	if selected || c.ID == m.current {
 		l1 := " " + mark + " " + name
+		if muted != "" {
+			l1 += " " + muted
+		}
 		if stamp != "" {
 			l1 += " " + stamp
 		}
@@ -419,17 +475,24 @@ func (m *Model) chatRow(c *conv, w int) (string, string) {
 	default:
 		mark = stDim.Render(mark)
 	}
-	stStamp := stDim
-	if c.Unread > 0 {
+	// A muted chat still counts what is unread, without calling attention.
+	stStamp, stCount := stDim, stBadge
+	switch {
+	case c.Muted:
+		stCount = stBadgeMuted
+	case c.Unread > 0:
 		stStamp = stOnline
 	}
 	l1 := " " + mark + " " + stName.Render(name)
+	if muted != "" {
+		l1 += " " + stDim.Render(muted)
+	}
 	if stamp != "" {
 		l1 += " " + stStamp.Render(stamp)
 	}
 	l2 := "   " + stDim.Render(prev)
 	if badge != "" {
-		l2 += " " + stBadge.Render(" "+badge+" ")
+		l2 += " " + stCount.Render(" "+badge+" ")
 	}
 	return fit(l1+" ", w), fit(l2+" ", w)
 }
@@ -442,7 +505,7 @@ func (m *Model) renderPane(g geom) []string {
 	c := m.cur()
 
 	// Header.
-	head, btn := "", ""
+	head := ""
 	left := 1
 	if !g.showSide {
 		head = " " + stButton.Render(btnSide)
@@ -450,25 +513,45 @@ func (m *Model) renderPane(g geom) []string {
 		left += width(btnSide) + 1
 	}
 	if c != nil {
+		// Buttons on the right, as many as fit: [buscar] [archivos].
+		var btns []string
+		var kinds []regionKind
+		if w >= 46 {
+			btns, kinds = append(btns, btnSearch), append(kinds, rgSearchBtn)
+		}
 		if w >= 34 {
-			btn = btnFiles
+			btns, kinds = append(btns, btnFiles), append(kinds, rgFilesBtn)
+		}
+		btnW := 0
+		for _, b := range btns {
+			btnW += width(b) + 1
 		}
 		titleW := w - left - 1
-		if btn != "" {
-			titleW -= width(btn) + 2
+		if btnW > 0 {
+			titleW -= btnW + 1
 		}
 		title := m.convName(c)
 		info := " · " + m.convInfo(c)
+		if c.Muted {
+			info += " · silenciado"
+		}
+		if width(title)+width(info) > titleW {
+			info = " · " + m.convInfo(c)
+		}
 		if width(title)+width(info) > titleW {
 			info = ""
 		}
 		title = trunc(title, titleW)
 		head += " " + stBold.Render(title) + stDim.Render(info)
 		m.add(region{x: x + left, y: g.bodyY, w: max(width(title)+width(info), 1), h: 1, kind: rgHeader})
-		if btn != "" {
-			gap := w - width(head) - width(btn) - 1
-			head += spaces(gap) + stButton.Render(btn)
-			m.add(region{x: x + w - width(btn) - 1, y: g.bodyY, w: width(btn), h: 1, kind: rgFilesBtn})
+		if btnW > 0 {
+			head += spaces(w - width(head) - btnW)
+			bx := x + w - btnW
+			for i, b := range btns {
+				head += stButton.Render(b) + " "
+				m.add(region{x: bx, y: g.bodyY, w: width(b), h: 1, kind: kinds[i]})
+				bx += width(b) + 1
+			}
 		}
 	}
 	out[0] = fit(head, w)
@@ -483,22 +566,54 @@ func (m *Model) renderPane(g geom) []string {
 	out[2+g.msgH] = fit(m.statusLine(c, w), w)
 	out[3+g.msgH] = rule
 
-	// Input row.
-	inW := w - 1
-	abtn := ""
-	if w >= 34 {
-		abtn = btnAttach
-		inW -= width(abtn) + 2
+	// What is being answered or edited.
+	if g.barH > 0 {
+		out[g.barY-g.bodyY] = m.composeBar(g, w)
 	}
-	m.input.SetWidth(max(inW-width(m.input.Prompt)-1, 1))
-	row := " " + fit(m.input.View(), inW)
-	m.add(region{x: x, y: g.bodyY + g.bodyH - 1, w: inW + 1, h: 1, kind: rgInput})
-	if abtn != "" {
-		row += " " + stButton.Render(abtn) + " "
-		m.add(region{x: x + inW + 2, y: g.bodyY + g.bodyH - 1, w: width(abtn), h: 1, kind: rgAttachBtn})
+
+	// Input rows: the text, with [adjuntar] next to its last row.
+	inW := inputW(w)
+	rows := strings.Split(m.input.View(), "\n")
+	m.add(region{x: x, y: g.inY, w: inW + 1, h: g.inH, kind: rgInput})
+	for i := 0; i < g.inH; i++ {
+		l := ""
+		if i < len(rows) {
+			l = rows[i]
+		}
+		row := " " + fit(l, inW)
+		if i == g.inH-1 && w >= 34 {
+			row += " " + stButton.Render(btnAttach) + " "
+			m.add(region{x: x + inW + 2, y: g.inY + i, w: width(btnAttach), h: 1, kind: rgAttachBtn})
+		}
+		out[g.inY-g.bodyY+i] = fit(row, w)
 	}
-	out[4+g.msgH] = fit(row, w)
 	return out
+}
+
+// composeBar is the row above the input that says which message is being
+// answered or edited, with a button to cancel.
+func (m *Model) composeBar(g geom, w int) string {
+	label, text := "", ""
+	switch {
+	case m.editing != nil:
+		label, text = "Editando tu mensaje", snippet(*m.editing)
+	case m.replyTo != nil:
+		who := clean(m.replyTo.FromName, false)
+		if m.replyTo.From == m.me.ID {
+			who = "ti"
+		}
+		label, text = "Respondiendo a "+who, snippet(*m.replyTo)
+	}
+	room := w - 3 - width(btnCancel) - 2
+	label = trunc(label, room)
+	if rest := room - width(label) - 3; rest >= 4 && text != "" {
+		text = " · " + trunc(text, rest)
+	} else {
+		text = ""
+	}
+	left := " " + stAccent.Render("▎ ") + stBold.Render(label) + stDim.Render(text)
+	m.add(region{x: g.mainX + w - width(btnCancel) - 1, y: g.barY, w: width(btnCancel), h: 1, kind: rgComposeCancel})
+	return fit(left, w-width(btnCancel)-1) + stButton.Render(btnCancel) + " "
 }
 
 func (m *Model) convInfo(c *conv) string {

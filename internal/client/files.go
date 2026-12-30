@@ -47,8 +47,9 @@ func HumanSize(n int64) string {
 
 // UploadFile sends the file at path into conversation conv. The server posts
 // the resulting message to the members; it is also returned. Files above the
-// limit announced by the server are refused before sending anything.
-func (c *Client) UploadFile(ctx context.Context, conv int64, path string) (proto.Message, error) {
+// limit announced by the server are refused before sending anything. replyTo
+// is the ID of the message being answered, or 0.
+func (c *Client) UploadFile(ctx context.Context, conv int64, path string, replyTo int64) (proto.Message, error) {
 	var msg proto.Message
 	path = ExpandPath(path)
 	f, err := os.Open(path)
@@ -71,6 +72,9 @@ func (c *Client) UploadFile(ctx context.Context, conv int64, path string) (proto
 			"el archivo pesa %s; el límite del servidor es %s", HumanSize(st.Size()), HumanSize(limit))}
 	}
 	q := url.Values{"conv": {strconv.FormatInt(conv, 10)}, "name": {filepath.Base(path)}}
+	if replyTo != 0 {
+		q.Set("reply_to", strconv.FormatInt(replyTo, 10))
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.url("/api/files?"+q.Encode()), f)
 	if err != nil {
 		return msg, err

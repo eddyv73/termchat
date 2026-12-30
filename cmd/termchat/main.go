@@ -28,6 +28,7 @@ func main() {
 		fmt.Fprintf(flag.CommandLine.Output(), "Uso: termchat [-server host:puerto] [-debug nombre] [-version]\n\n")
 		flag.PrintDefaults()
 		fmt.Fprintf(flag.CommandLine.Output(), "\nLa configuración vive en ~/.config/termchat (o en $%s).\n", client.EnvConfigDir)
+		fmt.Fprintf(flag.CommandLine.Output(), "%s=0 apaga las notificaciones de escritorio.\n", client.EnvNotify)
 	}
 	flag.Parse()
 
@@ -47,9 +48,22 @@ func main() {
 		}
 	}
 
+	// Preferences of this client. Desktop notifications are on unless the
+	// user turned them off in the session menu or TERMCHAT_NOTIFY=0 says so.
+	settings, err := client.LoadSettings(client.ConfigDir())
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "termchat: no se pudieron leer los ajustes guardados:", err)
+	}
 	opts := ui.Options{
-		Server:  client.DefaultServer,
-		Version: version,
+		Server:       client.DefaultServer,
+		Version:      version,
+		NoNotify:     settings.NoNotify,
+		NotifyLocked: client.NotifyForcedOff(),
+		SaveNotify: func(on bool) error {
+			s, _ := client.LoadSettings(client.ConfigDir())
+			s.NoNotify = !on
+			return client.SaveSettings(client.ConfigDir(), s)
+		},
 		Connect: func(server string) ui.Backend {
 			return ui.NewClientBackend(client.New(server, client.Options{}))
 		},

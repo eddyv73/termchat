@@ -110,6 +110,15 @@ var schemaV2 = []string{
 	`CREATE INDEX sessions_user ON sessions(user_id)`,
 }
 
+// schemaV3 adds replies, edits and per-member mute. reply_to is deliberately
+// not a foreign key: the original may be deleted later, and the answer then
+// shows it as gone (message IDs are never reused).
+var schemaV3 = []string{
+	`ALTER TABLE messages ADD COLUMN reply_to INTEGER NOT NULL DEFAULT 0`,
+	`ALTER TABLE messages ADD COLUMN edited INTEGER NOT NULL DEFAULT 0`,
+	`ALTER TABLE members ADD COLUMN muted INTEGER NOT NULL DEFAULT 0`,
+}
+
 var migrations = []func(tx *sql.Tx, now int64) error{
 	func(tx *sql.Tx, now int64) error {
 		_, err := tx.Exec(schemaV1)
@@ -122,6 +131,14 @@ var migrations = []func(tx *sql.Tx, now int64) error{
 				args = append(args, now)
 			}
 			if _, err := tx.Exec(q, args...); err != nil {
+				return err
+			}
+		}
+		return nil
+	},
+	func(tx *sql.Tx, now int64) error {
+		for _, q := range schemaV3 {
+			if _, err := tx.Exec(q); err != nil {
 				return err
 			}
 		}
